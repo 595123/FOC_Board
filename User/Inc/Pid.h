@@ -9,7 +9,7 @@ extern "C" {
 #include "FreeRTOS.h"
 
 // 通用时间步进 PID。增益单位由使用场景决定：本例速度环 Kp=A/rpm、Ki=A/(rpm·s)。
-// 时间基准为 FreeRTOS tick，调用周期至少 1 ms；同一 tick 内重复调用保持上次输出。
+// Pid_Update 使用 FreeRTOS tick。带 Dt 的接口由调用者传入实测间隔（s）。
 typedef struct
 {
   float kp;               // 比例增益
@@ -35,6 +35,9 @@ float Pid_Update(Pid_t *pid, float feedback);
 // 传感器有时间戳时由调用者提供采样间隔，单位 s。失败返回 NaN，不提交状态。
 // 两种时间基准不要在同一轮混用。
 float Pid_UpdateWithDt(Pid_t *pid, float feedback, float dt_s);
+
+// 附加输出与 PID 同量纲，在统一限幅和抗积分饱和之前相加。
+float Pid_UpdateWithBias(Pid_t *pid, float feedback, float dt_s, float bias);
 
 // 取得当前积分项输出（Ki×integral_error），用于遥测或调试观察。
 float Pid_GetIntegralOutput(const Pid_t *pid);

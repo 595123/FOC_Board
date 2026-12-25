@@ -79,7 +79,7 @@ uint8_t Foc_Current_SetReference(float id_ref_a, float iq_ref_a)
   }
   primask = __get_PRIMASK();
   __disable_irq();
-  if (s_enabled == 0U)
+  if ((s_enabled == 0U) || !Motor_Protection_Active() || ((TIM1->BDTR & TIM_BDTR_MOE) == 0U))
   {
     __set_PRIMASK(primask);
     return 0U;

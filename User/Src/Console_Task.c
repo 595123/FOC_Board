@@ -9,6 +9,8 @@
 
 #define CONSOLE_POLL_MS 20U
 #define CONSOLE_LINE_SIZE 64U
+#define PI_OPTIONS "cfg|i75|i125|p90|p90i75|p90i125"
+#define FOC_USAGE "ERR usage: foc curtest|iqstep 1|2|3|speedtest [base|slow|boost|PI]|motiontest [PI]|trace|stop  PI=" PI_OPTIONS "\r\n"
 
 static char s_line[CONSOLE_LINE_SIZE];
 static uint8_t s_line_length;
@@ -37,8 +39,11 @@ void Console_Task(void *argument)
     {
       if (read_result == 2U)
       {
+        // 溢出或硬件接收错误可能已经丢掉了停止命令。先撤销待启动请求并通知电机任务。
+        Motor_OpenLoop_RequestStop();
         s_line_overflow = 1U;
         s_line_length = 0U;
+        Dbg_Printf("ERR RX data lost, stop requested; send a newline before retry\r\n");
         continue;
       }
 
@@ -129,14 +134,14 @@ static void handle_foc(char *cursor)
 
   if (operation == NULL)
   {
-    Dbg_Printf("ERR usage: foc curtest|iqstep 1|2|3|speedtest [base|slow]|trace|stop\r\n");
+    Dbg_Printf(FOC_USAGE);
     return;
   }
   if (text_equals(operation, "curtest") != 0U)
   {
     if (next_token(&cursor) != NULL)
     {
-      Dbg_Printf("ERR usage: foc curtest|iqstep 1|2|3|speedtest [base|slow]|trace|stop\r\n");
+      Dbg_Printf(FOC_USAGE);
       return;
     }
     if (Motor_OpenLoop_RequestFocCurrentTest())
@@ -172,30 +177,36 @@ static void handle_foc(char *cursor)
       Dbg_Printf("ERR foc iqstep requires idle motor and encoder calibration\r\n");
     }
   }
-  else if (text_equals(operation, "speedtest") != 0U)
+  else if (text_equals(operation, "speedtest") || text_equals(operation, "motiontest"))
   {
+    bool motion = text_equals(operation, "motiontest") != 0U;
     Foc_Speed_Profile_t profile = FOC_SPEED_CONFIGURED;
     char *mode = next_token(&cursor);
     if (mode != NULL)
     {
-      if (text_equals(mode, "base")) { profile = FOC_SPEED_BASE; }
-      else if (text_equals(mode, "slow")) { profile = FOC_SPEED_SLOW; }
-      else { Dbg_Printf("ERR usage: foc speedtest [base|slow]\r\n"); return; }
-      if (next_token(&cursor) != NULL)
+      unsigned i;
+      for (i = 0; i < FOC_SPEED_PROFILE_COUNT; ++i)
       {
-        Dbg_Printf("ERR usage: foc speedtest [base|slow]\r\n");
+        profile = (Foc_Speed_Profile_t)i;
+        if (text_equals(mode, Foc_Speed_Config(profile)->name)) { break; }
+      }
+      if (i == FOC_SPEED_PROFILE_COUNT || next_token(&cursor) != NULL ||
+          (motion && !Foc_Speed_MotionAllowed(profile)))
+      {
+        Dbg_Printf(FOC_USAGE);
         return;
       }
     }
-    if (Motor_OpenLoop_RequestFocSpeedTest(profile))
+    if (motion ? Motor_OpenLoop_RequestFocMotionTest(profile) : Motor_OpenLoop_RequestFocSpeedTest(profile))
     {
       const Foc_Speed_Config_t *config = Foc_Speed_Config(profile);
-      Dbg_Printf("FOC_SPD queued mode=%s target=%s rpm, motor unloaded\r\n",
-                 config->name, Dbg_FmtX1(config->target_rpm));
+      Dbg_Printf("%s queued mode=%s target=%s%s rpm, motor unloaded\r\n",
+                 motion ? "FOC_MOV" : "FOC_SPD", config->name, motion ? "+/-" : "",
+                 Dbg_FmtX1(config->target_rpm));
     }
     else
     {
-      Dbg_Printf("ERR foc speedtest requires idle motor and encoder calibration\r\n");
+      Dbg_Printf("ERR foc %s requires idle motor and encoder calibration\r\n", operation);
     }
   }
   else if (text_equals(operation, "trace") != 0U)
@@ -210,7 +221,7 @@ static void handle_foc(char *cursor)
   {
     if (next_token(&cursor) != NULL)
     {
-      Dbg_Printf("ERR usage: foc curtest|iqstep 1|2|3|speedtest [base|slow]|trace|stop\r\n");
+      Dbg_Printf(FOC_USAGE);
       return;
     }
     Motor_OpenLoop_RequestStop();
@@ -218,7 +229,7 @@ static void handle_foc(char *cursor)
   }
   else
   {
-    Dbg_Printf("ERR usage: foc curtest|iqstep 1|2|3|speedtest [base|slow]|trace|stop\r\n");
+    Dbg_Printf(FOC_USAGE);
   }
 }
 
@@ -484,6 +495,9 @@ static void print_help(void)
   Dbg_Printf("  enc focverify             low-voltage +/- q-axis angle precheck\r\n");
   Dbg_Printf("  foc curtest               small-current closed-loop Id/Iq test\r\n");
   Dbg_Printf("  foc iqstep 1|2|3          single fixed Iq step test\r\n");
-  Dbg_Printf("  foc speedtest [base|slow] configured / reference / slower reference\r\n  foc trace                 dump last speed test after stop\r\n");
+  Dbg_Printf("  foc speedtest [base|slow|boost|PI] one forward run\r\n");
+  Dbg_Printf("  foc motiontest [PI]       forward, zero speed, reverse, zero speed\r\n");
+  Dbg_Printf("  PI = " PI_OPTIONS "  percentages of cfg, default cfg\r\n");
+  Dbg_Printf("  foc trace                 dump last speed or motion test after stop\r\n");
   Dbg_Printf("  foc stop                  request stop of the current test\r\n");
 }

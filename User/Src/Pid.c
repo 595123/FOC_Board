@@ -54,8 +54,13 @@ float Pid_Update(Pid_t *pid, float feedback)
 
 float Pid_UpdateWithDt(Pid_t *pid, float feedback, float dt)
 {
+  return Pid_UpdateWithBias(pid, feedback, dt, 0.0f);
+}
+
+float Pid_UpdateWithBias(Pid_t *pid, float feedback, float dt, float bias)
+{
   if ((pid == NULL) || !isfinite(feedback) || !isfinite(pid->setpoint) ||
-      !isfinite(dt) || (dt <= 0.0f))
+      !isfinite(dt) || (dt <= 0.0f) || !isfinite(bias))
   {
     return NAN;
   }
@@ -65,7 +70,7 @@ float Pid_UpdateWithDt(Pid_t *pid, float feedback, float dt)
   float unsaturated, output;
   error_derivative = (error - pid->previous_error) / dt;
   next_integral = pid->integral_error + (error + pid->previous_error) * dt * 0.5f; // 梯形积分
-  proportional = pid->kp * error;
+  proportional = pid->kp * error + bias;
   integral = pid->ki * next_integral;
   derivative = pid->kd * error_derivative;
   unsaturated = proportional + integral + derivative;

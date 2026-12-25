@@ -113,12 +113,14 @@ uint8_t Dbg_ReadChar(uint8_t *ch)
     return DBG_RX_EMPTY;
   }
 
-  // Protect the overflow notification from a simultaneous receive interrupt.
+  // 发生溢出时丢失点可能在队尾多行之后。先丢弃积压字节，再让控制台丢到下一个换行，
+  // 防止把丢字节前后的两段拼成一条有效的电机命令。
   if (s_rx_overflow != 0U)
   {
     taskENTER_CRITICAL();
     if (s_rx_overflow != 0U)
     {
+      s_rx_tail = s_rx_head;
       s_rx_overflow = 0U;
       taskEXIT_CRITICAL();
       return DBG_RX_OVERFLOW;

@@ -68,6 +68,13 @@ bool Motor_OpenLoop_RequestFocSpeedTest(Foc_Speed_Profile_t profile)
                                           .speed_profile = profile}, true);
 }
 
+bool Motor_OpenLoop_RequestFocMotionTest(Foc_Speed_Profile_t profile)
+{
+  if (!Foc_Speed_MotionAllowed(profile)) { return false; }
+  return request_if_idle((Motor_Command_t){.type = MOTOR_REQUEST_FOC_MOTION,
+                                          .speed_profile = profile}, true);
+}
+
 static Motor_Command_t take_locked(bool running)
 {
   Motor_Command_t command = s_pending;
@@ -98,6 +105,7 @@ Motor_Command_t Motor_Request_TakeIdle(void)
     case MOTOR_REQUEST_FOC_VERIFY: g_ol_state = 4U; break;
     case MOTOR_REQUEST_FOC_CURRENT:
     case MOTOR_REQUEST_FOC_IQ_STEPS:
+    case MOTOR_REQUEST_FOC_MOTION:
     case MOTOR_REQUEST_FOC_SPEED: g_ol_state = 5U; break;
     default: break;
   }

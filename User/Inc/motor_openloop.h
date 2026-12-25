@@ -43,6 +43,8 @@ bool Motor_OpenLoop_RequestFocCurrentTest(void);
 bool Motor_OpenLoop_RequestFocIqStep(uint8_t step_index);
 // foc speedtest：首轮有限时长低速速度 PI 试验。
 bool Motor_OpenLoop_RequestFocSpeedTest(Foc_Speed_Profile_t profile);
+// foc motiontest：正反转、斜坡减速和两次零速闭环。
+bool Motor_OpenLoop_RequestFocMotionTest(Foc_Speed_Profile_t profile);
 
 // 修改普通 V/f 目标电频率，Hz；编码器自校准时可把转速调到指定区间。
 void Motor_OpenLoop_SetFreq(float hz);

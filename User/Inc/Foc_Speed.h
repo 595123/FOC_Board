@@ -38,16 +38,36 @@ extern "C" {
 #define FOC_SPEED_BASE_BANDWIDTH_HZ     67.0f
 #define FOC_SPEED_BASE_ZERO_HZ          (2.65f * 44.5f / FOC_SPEED_BASE_BANDWIDTH_HZ)
 #define FOC_SPEED_SLOW_TARGET_RPM        8.0f
+// 仅 foc speedtest boost 的保持段启用。原 PI 不滤波，额外的比例支路只跟随慢变化。
+// 支路单独限幅后仍与 PI 共用 ±0.08 A 总限幅。
+#define FOC_SPEED_BOOST_RATIO            0.30f
+#define FOC_SPEED_BOOST_TAU_MS          16.0f
+#define FOC_SPEED_BOOST_LIMIT_A          0.008f
 #define FOC_SPEED_TEST_ACTIVE_MS (FOC_SPEED_TEST_RAMP_MS + FOC_SPEED_TEST_HOLD_MS)
+// motiontest 每方向各执行一次斜坡、恒速、减速和零速闭环。之后才撤销 PI。
+#define FOC_MOTION_ZERO_MS           700U
+#define FOC_MOTION_LEG_MS (2U * FOC_SPEED_TEST_RAMP_MS + FOC_SPEED_TEST_HOLD_MS + FOC_MOTION_ZERO_MS)
+#define FOC_MOTION_ACTIVE_MS       (2U * FOC_MOTION_LEG_MS)
+#define FOC_MOTION_TRACE_STRIDE       4U   // 每四拍合并记录，控制和保护仍每拍运行
+#define FOC_MOTION_SETTLE_MS        100U
+#define FOC_MOTION_SETTLE_RPM         2.0f
+#define FOC_MOTION_LIMIT_MS          50U   // 连续达到 Iq 上限则中止
 #ifndef FOC_SPEED_TRACE_ENABLE
-#define FOC_SPEED_TRACE_ENABLE           1 // 设为 0 可释放 1000 × 10 B 诊断区
+#define FOC_SPEED_TRACE_ENABLE           1 // 设为 0 可释放 1000 × 12 B 诊断区
 #endif
 
 typedef enum
 {
   FOC_SPEED_CONFIGURED,
   FOC_SPEED_BASE,
-  FOC_SPEED_SLOW
+  FOC_SPEED_SLOW,
+  FOC_SPEED_BOOST,
+  FOC_SPEED_I75,
+  FOC_SPEED_I125,
+  FOC_SPEED_P90,
+  FOC_SPEED_P90_I75,
+  FOC_SPEED_P90_I125,
+  FOC_SPEED_PROFILE_COUNT
 } Foc_Speed_Profile_t;
 
 typedef struct
@@ -57,9 +77,11 @@ typedef struct
   float bandwidth_hz;
   float kp;
   float ki;
+  float boost_kp;          // 保持段附加的低通比例增益，A/rpm，0 表示普通 PI
 } Foc_Speed_Config_t;
 
 const Foc_Speed_Config_t *Foc_Speed_Config(Foc_Speed_Profile_t profile);
+bool Foc_Speed_MotionAllowed(Foc_Speed_Profile_t profile);
 
 typedef struct
 {
@@ -67,7 +89,7 @@ typedef struct
   float feedback_rpm;      // 相邻控制拍之间的整段位移 / 实测时间，rpm
   float error_rpm;         // target_rpm - feedback_rpm，rpm
   float iq_ref_a;          // 速度 PI 输出并交给电流内环的 Iq 给定，A
-  float p_output_a;        // 比例项，A
+  float p_output_a;        // 直接比例项与低通比例项之和，A
   float i_output_a;        // 积分项，A
   float iq_before_a;       // 下发本拍给定前的最后一个内环样本，A
   uint32_t current_count;  // 与 iq_before_a 对应的内环序号
@@ -75,6 +97,17 @@ typedef struct
   uint32_t limit_cycles;   // 输出达到 ±FOC_SPEED_IQ_LIMIT_A 的周期数
   uint8_t enabled;         // 1 表示速度 PI 正在运行
 } Foc_Speed_Data_t;
+
+// 每段按 1 ms 统计，位移按带方向的编码器增量累加，允许跨越机械零点。
+typedef struct
+{
+  uint32_t samples;
+  float sum_rpm;
+  float sum_error_sq;
+  float sum_ref_a;
+  int32_t travel_counts;
+  float tail_abs_sum_rpm; // 仅零速段末 FOC_MOTION_SETTLE_MS 拍
+} Foc_Motion_Segment_t;
 
 // 速度试验运行器填写的统计快照，报告层只读取，不修改 PI 内部状态。
 typedef struct
@@ -98,6 +131,7 @@ typedef struct
   float fast_max_rpm;
   float fast_rms_error_rpm;
   float fast_peak_rpm;     // 全程所有短窗中绝对值最大的有符号速度
+  uint32_t fast_peak_n;    // 对应的 1 ms 序号，包含回零段和触发保护的拍
   uint32_t sample_gaps;
   uint32_t min_dt_us;
   uint32_t max_dt_us;
@@ -110,14 +144,15 @@ typedef struct
   uint32_t saturated_cycles;
   uint32_t isr_cycles_max;
   uint32_t elapsed_ms;
+  Foc_Motion_Segment_t segment[4]; // 正恒速、第一次零速、反恒速、第二次零速
 } Foc_Speed_Test_Stats_t;
 
 // 在任务上下文启动一轮速度 PI，会清除上次的比例、积分和限幅统计。
 void Foc_Speed_Begin(const Foc_Speed_Config_t *config);
 
-// 设置当前目标并执行一次 PI，返回 Iq 给定，A。仅由电机任务在 1 ms 节拍调用。
+// 仅由电机任务在 1 ms 节拍调用。holding 在保持段为真，其余阶段清除附加比例状态。
 float Foc_Speed_Update(float target_rpm, float feedback_rpm, float dt_s,
-                       float iq_before_a, uint32_t current_count);
+                       float iq_before_a, uint32_t current_count, bool holding);
 
 // 停止速度 PI 并把发布输出清零；调用者仍需把电流内环给定清零。
 void Foc_Speed_Disable(void);

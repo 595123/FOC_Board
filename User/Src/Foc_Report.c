@@ -1,6 +1,7 @@
 #include "Foc_Report.h"
 #include "Current_Sense.h"
 #include "DeBug_Uart.h"
+#include "MT6835.h"
 #include <math.h>
 
 void Foc_Report_CalibrationBlocked(Motor_Fault_t fault)
@@ -379,6 +380,84 @@ void Foc_Report_SpeedBlocked(Motor_Fault_t fault)
              Motor_Protection_Name(fault));
 }
 
+void Foc_Report_MotionStart(const Foc_Speed_Config_t *config)
+{
+  char kp[DBG_VALUE_SIZE], ki[DBG_VALUE_SIZE], limit[DBG_VALUE_SIZE];
+  Dbg_FormatFixed(kp, sizeof(kp), config->kp, 6U);
+  Dbg_FormatFixed(ki, sizeof(ki), config->ki, 6U);
+  Dbg_FormatFixed(limit, sizeof(limit), FOC_SPEED_IQ_LIMIT_A, 3U);
+  Dbg_Printf("FOC_MOV start preset=%s target=+/-%s rpm Kp=%s Ki=%s Iqlim=+/-%s A guard=%s rpm\r\n",
+             config->name, Dbg_FmtX1(config->target_rpm), kp, ki, limit, Dbg_FmtX1(FOC_SPEED_TEST_MAX_RPM));
+  Dbg_Printf("FOC_MOV leg=up/hold/down/zero %u/%u/%u/%u ms x2 settle=%s rpm last=%u ms\r\n",
+             (unsigned)FOC_SPEED_TEST_RAMP_MS, (unsigned)FOC_SPEED_TEST_HOLD_MS,
+             (unsigned)FOC_SPEED_TEST_RAMP_MS, (unsigned)FOC_MOTION_ZERO_MS,
+             Dbg_FmtX1(FOC_MOTION_SETTLE_RPM), (unsigned)FOC_MOTION_SETTLE_MS);
+}
+
+static const char *motion_reason(Foc_Test_Result_t result)
+{
+  switch (result)
+  {
+    case FOC_TEST_RESULT_CANCELLED: return "cancelled";
+    case FOC_TEST_RESULT_ENCODER_FAILED: return "encoder";
+    case FOC_TEST_RESULT_OVERSPEED: return "overspeed";
+    case FOC_TEST_RESULT_WRONG_DIRECTION: return "wrong_direction";
+    case FOC_TEST_RESULT_TIMING: return "timing";
+    case FOC_TEST_RESULT_PROTECTION: return "protection_or_current";
+    case FOC_TEST_RESULT_NOT_SETTLED: return "not_settled";
+    case FOC_TEST_RESULT_LOW_MOTION: return "low_motion";
+    case FOC_TEST_RESULT_IQ_LIMIT: return "iq_limit";
+    default: return "start_or_PI";
+  }
+}
+
+void Foc_Report_MotionResult(Foc_Test_Result_t result, Motor_Fault_t fault,
+                             uint32_t fault_count, const Foc_Speed_Test_Stats_t *s)
+{
+  static const char *const names[] = {"fwd", "zero1", "rev", "zero2"};
+  for (unsigned i = 0U; i < 4U; ++i)
+  {
+    const Foc_Motion_Segment_t *seg = &s->segment[i];
+    if (seg->samples == 0U) { continue; }
+    float n = (float)seg->samples;
+    float deg = (float)seg->travel_counts * (360.0f / (float)MT6835_ANGLE_MAX);
+    char mean[DBG_VALUE_SIZE], rms[DBG_VALUE_SIZE], travel[DBG_VALUE_SIZE], iq[DBG_VALUE_SIZE];
+    Dbg_FormatFixed(mean, sizeof(mean), seg->sum_rpm / n, 3U);
+    Dbg_FormatFixed(rms, sizeof(rms), sqrtf(seg->sum_error_sq / n), 3U);
+    Dbg_FormatFixed(travel, sizeof(travel), deg, 3U);
+    Dbg_FormatFixed(iq, sizeof(iq), seg->sum_ref_a * 1000.0f / n, 2U);
+    Dbg_Printf("FOC_MOV %s n=%lu mean=%s rms_err=%s rpm travel_deg=%s iqref_mA=%s\r\n",
+               names[i], (unsigned long)seg->samples, mean, rms, travel, iq);
+    if ((i & 1U) && seg->samples == FOC_MOTION_ZERO_MS)
+    {
+      Dbg_Printf("FOC_MOV %s tail_abs_rpm=%s\r\n", names[i],
+                 Dbg_FmtX2(seg->tail_abs_sum_rpm / (float)FOC_MOTION_SETTLE_MS));
+    }
+  }
+  Dbg_Printf("FOC_MOV obs dt_us=%lu/%lu peak2k=%s peak_n=%lu gaps=%lu crc=%lu spi=%lu reset=%lu\r\n",
+             (unsigned long)s->min_dt_us, (unsigned long)s->max_dt_us, Dbg_FmtX2(s->fast_peak_rpm),
+             (unsigned long)s->fast_peak_n, (unsigned long)s->sample_gaps,
+             (unsigned long)s->crc_errors, (unsigned long)s->spi_errors, (unsigned long)s->fast_resets);
+  Dbg_Printf("FOC_MOV iq lim_cyc=%lu sat=%lu peak_phase=%s A isr_max=%lu\r\n",
+             (unsigned long)s->speed_limit_cycles, (unsigned long)s->saturated_cycles,
+             Dbg_FmtX2(s->peak_phase_a), (unsigned long)s->isr_cycles_max);
+  if (fault != MOTOR_OK)
+  {
+    Dbg_Printf("FOC_MOV stopped reason=%s faults=%lu elapsed=%lu ms\r\n",
+               Motor_Protection_Name(fault), (unsigned long)fault_count, (unsigned long)s->elapsed_ms);
+  }
+  else if (result == FOC_TEST_RESULT_OK)
+  {
+    Dbg_Printf("FOC_MOV done elapsed=%lu ms\r\n", (unsigned long)s->elapsed_ms);
+  }
+  else
+  {
+    Dbg_Printf("FOC_MOV stopped reason=%s elapsed=%lu ms rpm=%s fast=%s raw=%s\r\n",
+               motion_reason(result), (unsigned long)s->elapsed_ms,
+               Dbg_FmtX2(s->exit_rpm), Dbg_FmtX2(s->exit_fast_rpm), Dbg_FmtX2(s->exit_raw_rpm));
+  }
+}
+
 void Foc_Report_SpeedStart(const Foc_Speed_Config_t *config)
 {
   char target[DBG_VALUE_SIZE], kp[DBG_VALUE_SIZE], ki[DBG_VALUE_SIZE];
@@ -393,17 +472,25 @@ void Foc_Report_SpeedStart(const Foc_Speed_Config_t *config)
              target, kp, ki, limit,
              (unsigned)FOC_SPEED_TEST_RAMP_MS, (unsigned)FOC_SPEED_TEST_HOLD_MS,
              guard, config->name, Dbg_FmtX1(config->bandwidth_hz));
+  if (config->boost_kp > 0.0f)
+  {
+    Dbg_FormatFixed(kp, sizeof(kp), config->boost_kp, 6U);
+    Dbg_FormatFixed(limit, sizeof(limit), FOC_SPEED_BOOST_LIMIT_A, 3U);
+    Dbg_Printf("FOC_SPD boost hold_only add_kp=%s tau_ms=%s cap_A=%s\r\n",
+               kp, Dbg_FmtX1(FOC_SPEED_BOOST_TAU_MS), limit);
+  }
 }
 
 void Foc_Report_SpeedResult(Foc_Test_Result_t result, Motor_Fault_t fault,
                             uint32_t fault_count, const Foc_Speed_Test_Stats_t *stats)
 {
-  Dbg_Printf("FOC_SPD obs dt_us=%lu/%lu fast_rms=%s fast_min=%s fast_max=%s peak2k=%s gaps=%lu crc=%lu spi=%lu reset=%lu\r\n",
+  Dbg_Printf("FOC_SPD obs dt_us=%lu/%lu fast_rms=%s fast_min=%s fast_max=%s peak2k=%s gaps=%lu crc=%lu spi=%lu reset=%lu peak_n=%lu\r\n",
              (unsigned long)stats->min_dt_us, (unsigned long)stats->max_dt_us,
              Dbg_FmtX2(stats->fast_rms_error_rpm), Dbg_FmtX2(stats->fast_min_rpm),
              Dbg_FmtX2(stats->fast_max_rpm), Dbg_FmtX2(stats->fast_peak_rpm),
              (unsigned long)stats->sample_gaps, (unsigned long)stats->crc_errors,
-             (unsigned long)stats->spi_errors, (unsigned long)stats->fast_resets);
+             (unsigned long)stats->spi_errors, (unsigned long)stats->fast_resets,
+             (unsigned long)stats->fast_peak_n);
   if (fault != MOTOR_OK)
   {
     Dbg_Printf("FOC_SPD stop by %s (faults=%lu) phase_peak=%s A\r\n",

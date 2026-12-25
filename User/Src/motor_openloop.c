@@ -188,8 +188,9 @@ void Motor_OpenLoop_Task(void *argument)
       continue;
     }
 
-    if (request == MOTOR_REQUEST_FOC_SPEED)
+    if ((request == MOTOR_REQUEST_FOC_SPEED) || (request == MOTOR_REQUEST_FOC_MOTION))
     {
+      const bool motion = request == MOTOR_REQUEST_FOC_MOTION;
       Motor_Fault_t fault;
       Encoder_FocCalibration_t calibration;
       Foc_Speed_Test_Stats_t stats = {0};
@@ -198,25 +199,36 @@ void Motor_OpenLoop_Task(void *argument)
       fault = Motor_Runtime_FocTestPrepare(&calibration);
       if (fault != MOTOR_OK)
       {
-        Foc_Report_SpeedBlocked(fault);
+        if (motion) { Dbg_Printf("FOC_MOV blocked %s; run enc foccal first\r\n", Motor_Protection_Name(fault)); }
+        else { Foc_Report_SpeedBlocked(fault); }
         continue;
       }
 
       const Foc_Speed_Config_t *config = Foc_Speed_Config(command.speed_profile);
-      if ((config == NULL) || (calibration.direction != ENC_RPM_SIGN))
+      if ((config == NULL) || (calibration.direction != ENC_RPM_SIGN) ||
+          (motion && !Foc_Speed_MotionAllowed(command.speed_profile)))
       {
         g_ol_state = 3U;
-        Dbg_Printf("FOC_SPD blocked: check speed profile and encoder direction\r\n");
+        Dbg_Printf("%s blocked: check speed profile and encoder direction\r\n", motion ? "FOC_MOV" : "FOC_SPD");
         continue;
       }
-      Foc_Report_SpeedStart(config);
-      result = Foc_SpeedTest_Run(config, &stats);
+      if (motion)
+      {
+        Foc_Report_MotionStart(config);
+        result = Foc_MotionTest_Run(command.speed_profile, &stats);
+      }
+      else
+      {
+        Foc_Report_SpeedStart(config);
+        result = Foc_SpeedTest_Run(config, &stats);
+      }
       fault = Motor_Runtime_FocTestFinish();
       if (fault != MOTOR_OK)
       {
         g_ol_faults++;
       }
-      Foc_Report_SpeedResult(result, fault, g_ol_faults, &stats);
+      if (motion) { Foc_Report_MotionResult(result, fault, g_ol_faults, &stats); }
+      else { Foc_Report_SpeedResult(result, fault, g_ol_faults, &stats); }
       continue;
     }
 

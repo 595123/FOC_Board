@@ -1,5 +1,6 @@
 // 速度试验只在电机任务中运行。每拍先读反馈，再下发新给定，运行中不打印。
 #include "Foc_SpeedTest.h"
+#include "Foc_Motion.h"
 #include "Encoder_Task.h"
 #include "MT6835.h"
 #include "Foc_Current.h"
@@ -26,13 +27,22 @@ typedef struct
   int16_t fast_crpm;
   int16_t ref_10ua;
   int16_t iq_100ua;
+  int16_t peak_crpm; // 本拍内全部短窗的有符号绝对峰值，可能与最后一个短窗不同
 } TraceRow;
 
-_Static_assert(sizeof(TraceRow) == 10U, "检查诊断 RAM 预算");
+_Static_assert(sizeof(TraceRow) == 12U, "检查诊断 RAM 预算");
+_Static_assert(FOC_MOTION_ACTIVE_MS <= FOC_SPEED_TEST_ACTIVE_MS * FOC_MOTION_TRACE_STRIDE &&
+               FOC_SPEED_TEST_RAMP_MS % FOC_MOTION_TRACE_STRIDE == 0U &&
+               FOC_SPEED_TEST_HOLD_MS % FOC_MOTION_TRACE_STRIDE == 0U &&
+               FOC_MOTION_ZERO_MS % FOC_MOTION_TRACE_STRIDE == 0U, "运动轨迹必须对齐缓存和阶段");
+_Static_assert(FOC_MOTION_TRACE_STRIDE * 1500U * FOC_SPEED_TEST_MAX_RPM *
+               (float)MT6835_ANGLE_MAX / 60000000.0f < 32767.0f, "检查合并后的角增量范围");
 static TraceRow s_trace[FOC_SPEED_TEST_ACTIVE_MS];
 static uint32_t s_initial_angle;
 static const Foc_Speed_Config_t *s_config;
 static volatile uint32_t s_count;
+static volatile bool s_control_ok;
+static bool s_motion;
 static volatile bool s_dump_requested;
 
 static int16_t quantize(float value)
@@ -42,14 +52,25 @@ static int16_t quantize(float value)
   return (int16_t)(value + (value >= 0.0f ? 0.5f : -0.5f));
 }
 
-static void record_sample(int32_t delta, uint32_t dt_us, float fast, const Foc_Speed_Data_t *speed)
+static void record_sample(uint32_t elapsed, int32_t delta, uint32_t dt_us, float fast, float peak,
+                          const Foc_Speed_Data_t *speed)
 {
   if (s_count >= FOC_SPEED_TEST_ACTIVE_MS) { return; }
   TraceRow *row = &s_trace[s_count];
-  row->delta = (int16_t)delta;
-  row->dt_us = (uint16_t)dt_us;
+  // motion 每 4 ms 求总位移、总时间和全部短窗的有符号绝对峰值。
+  // 直接在尚未发布的那行累加，中途退出不导出残缺行。v2 仍逐拍记录。
+  uint32_t stride = s_motion ? FOC_MOTION_TRACE_STRIDE : 1U;
+  uint32_t offset = elapsed % stride;
+  if (offset == 0U) { *row = (TraceRow){0}; }
+  row->delta = (int16_t)(row->delta + delta);
+  row->dt_us = (uint16_t)(row->dt_us + dt_us);
+  if (fabsf(peak * 100.0f) > fabsf((float)row->peak_crpm))
+  {
+    row->peak_crpm = quantize(peak * 100.0f);
+  }
+  if (offset + 1U < stride) { return; }
   row->fast_crpm = quantize(fast * 100.0f);
-  // 未限幅时 I=IqRef-P，限幅时离线标记 I 不可由输出反推。保留实际下发的 IqRef。
+  // 电流和末窗取本组末拍。v3 的区间均速不能用于反算末拍 PI。
   row->ref_10ua = quantize(speed->iq_ref_a * 100000.0f);
   row->iq_100ua = quantize(speed->iq_before_a * 10000.0f);
   s_count++;
@@ -83,14 +104,35 @@ void Foc_SpeedTest_ServiceTrace(void)
   bool ready = idle_for_trace();
   uint32_t count = s_count;
   uint32_t initial = s_initial_angle;
+  bool control_ok = s_control_ok;
+  bool motion = s_motion;
   const Foc_Speed_Config_t *config = s_config;
   taskEXIT_CRITICAL();
   if (ready && count && config)
   {
-    Dbg_Printf("SPDT begin mode=%s n=%lu a0=%lu sign=%d ramp=%u target_crpm=%d kp_n=%ld ki_n=%ld\r\n",
+    if (motion)
+    {
+      Dbg_Printf("SPDT begin mode=motion preset=%s n=%lu a0=%lu sign=%d ramp=%u hold=%u zero=%u"
+                 " stride=%u target_crpm=%d kp_n=%ld ki_n=%ld v=3 lim_ua=%lu ctrl_ok=%u\r\n",
+                 config->name, (unsigned long)count, (unsigned long)initial, ENC_RPM_SIGN,
+                 (unsigned)FOC_SPEED_TEST_RAMP_MS, (unsigned)FOC_SPEED_TEST_HOLD_MS,
+                 (unsigned)FOC_MOTION_ZERO_MS, (unsigned)FOC_MOTION_TRACE_STRIDE,
+                 (int)(config->target_rpm * 100.0f + 0.5f), (long)(config->kp * 1.0e9f + 0.5f),
+                 (long)(config->ki * 1.0e9f + 0.5f),
+                 (unsigned long)(FOC_SPEED_IQ_LIMIT_A * 1.0e6f + 0.5f), (unsigned)control_ok);
+    }
+    else
+    {
+      Dbg_Printf("SPDT begin mode=%s n=%lu a0=%lu sign=%d ramp=%u target_crpm=%d kp_n=%ld ki_n=%ld"
+               " v=2 boost_n=%ld tau_us=%lu cap_ua=%lu lim_ua=%lu ctrl_ok=%u\r\n",
                config->name, (unsigned long)count, (unsigned long)initial, ENC_RPM_SIGN,
                (unsigned)FOC_SPEED_TEST_RAMP_MS, (int)(config->target_rpm * 100.0f + 0.5f),
-               (long)(config->kp * 1.0e9f + 0.5f), (long)(config->ki * 1.0e9f + 0.5f));
+               (long)(config->kp * 1.0e9f + 0.5f), (long)(config->ki * 1.0e9f + 0.5f),
+               (long)(config->boost_kp * 1.0e9f + 0.5f),
+               (unsigned long)(FOC_SPEED_BOOST_TAU_MS * 1000.0f + 0.5f),
+               (unsigned long)(FOC_SPEED_BOOST_LIMIT_A * 1.0e6f + 0.5f),
+               (unsigned long)(FOC_SPEED_IQ_LIMIT_A * 1.0e6f + 0.5f), (unsigned)control_ok);
+    }
     uint32_t i = 0U;
     for (; i < count; i++)
     {
@@ -100,9 +142,9 @@ void Foc_SpeedTest_ServiceTrace(void)
       TraceRow row = s_trace[i];
       taskEXIT_CRITICAL();
       if (!ready) { break; }
-      Dbg_Printf("SPDT %lu,%d,%u,%d,%d,%d\r\n", (unsigned long)(i + 1U),
+      Dbg_Printf("SPDT %lu,%d,%u,%d,%d,%d,%d\r\n", (unsigned long)(i + 1U),
                  (int)row.delta, (unsigned)row.dt_us, (int)row.fast_crpm,
-                 (int)row.ref_10ua, (int)row.iq_100ua);
+                 (int)row.ref_10ua, (int)row.iq_100ua, (int)row.peak_crpm);
     }
     Dbg_Printf("SPDT %s n=%lu\r\n", (i == count) ? "end" : "abort", (unsigned long)i);
   }
@@ -140,9 +182,12 @@ static void accumulate_hold(Foc_Speed_Test_Stats_t *s, float rpm, float fast, fl
   s->hold_samples++;
 }
 
-Foc_Test_Result_t Foc_SpeedTest_Run(const Foc_Speed_Config_t *config, Foc_Speed_Test_Stats_t *s)
+static Foc_Test_Result_t run_test(const Foc_Speed_Config_t *config, Foc_Speed_Test_Stats_t *s,
+                                  bool motion)
 {
-  const uint32_t total_ms = FOC_SPEED_TEST_ACTIVE_MS + FOC_SPEED_TEST_ZERO_MS;
+  const uint32_t active_ms = motion ? FOC_MOTION_ACTIVE_MS : FOC_SPEED_TEST_ACTIVE_MS;
+  const uint32_t total_ms = active_ms + FOC_SPEED_TEST_ZERO_MS;
+  Foc_Motion_State_t state = {0};
   Foc_Test_Result_t result = FOC_TEST_RESULT_OK;
   Encoder_Data_t enc = {0};
   Foc_Current_Data_t foc = {0};
@@ -153,6 +198,8 @@ Foc_Test_Result_t Foc_SpeedTest_Run(const Foc_Speed_Config_t *config, Foc_Speed_
 #if FOC_SPEED_TRACE_ENABLE
   s_dump_requested = false;
   s_count = 0U;
+  s_control_ok = false;
+  s_motion = motion;
   s_config = config;
 #endif
   Motor_StartResult_t started = Motor_Runtime_Start();
@@ -186,7 +233,8 @@ Foc_Test_Result_t Foc_SpeedTest_Run(const Foc_Speed_Config_t *config, Foc_Speed_
 #endif
   Foc_Speed_Begin(config);
   TickType_t next = xTaskGetTickCount();
-  for (uint32_t elapsed = 0U; elapsed < total_ms; elapsed++)
+  // 最后一次等待后仍检查停机、失采和超速，再退出。最后一拍不再下发新给定。
+  for (uint32_t elapsed = 0U; elapsed <= total_ms; elapsed++)
   {
     (void)xTaskDelayUntil(&next, pdMS_TO_TICKS(1U));
     s->elapsed_ms = elapsed;
@@ -197,7 +245,11 @@ Foc_Test_Result_t Foc_SpeedTest_Run(const Foc_Speed_Config_t *config, Foc_Speed_
     }
     bool valid = read_encoder(&enc, &fast_peak);
     s->sample_gaps = enc.sample_gaps - gaps0;
-    if (fabsf(fast_peak) > fabsf(s->fast_peak_rpm)) { s->fast_peak_rpm = fast_peak; }
+    if (fabsf(fast_peak) > fabsf(s->fast_peak_rpm))
+    {
+      s->fast_peak_rpm = fast_peak;
+      s->fast_peak_n = elapsed + 1U;
+    }
     s->crc_errors = enc.crc_errors - crc0;
     s->spi_errors = enc.spi_errors - spi0;
     s->fast_resets = enc.fast_resets - reset0;
@@ -239,23 +291,35 @@ Foc_Test_Result_t Foc_SpeedTest_Run(const Foc_Speed_Config_t *config, Foc_Speed_
       break;
     }
     last_current = foc.sample_count;
+    if (motion && (elapsed == FOC_MOTION_LEG_MS || elapsed == active_ms) &&
+        !Foc_Motion_Settled(s, elapsed, rpm, enc.rpm_raw))
+    {
+      result = FOC_TEST_RESULT_NOT_SETTLED;
+      break;
+    }
     if (rpm > s->peak_rpm) { s->peak_rpm = rpm; }
+    if (elapsed == total_ms) { break; }
 
     float iq_ref = 0.0f;
-    if (elapsed < FOC_SPEED_TEST_ACTIVE_MS)
+    if (elapsed < active_ms)
     {
       float target = config->target_rpm;
-      if (elapsed < FOC_SPEED_TEST_RAMP_MS)
+      if (motion)
+      {
+        target = Foc_Motion_Target(elapsed, target);
+      }
+      else if (elapsed < FOC_SPEED_TEST_RAMP_MS)
       {
         target *= (float)(elapsed + 1U) / (float)FOC_SPEED_TEST_RAMP_MS;
       }
-      iq_ref = Foc_Speed_Update(target, rpm, dt_s, foc.iq, foc.sample_count);
-      if ((s->rise_ms == UINT32_MAX) && (rpm >= 0.9f * config->target_rpm))
+      iq_ref = Foc_Speed_Update(target, rpm, dt_s, foc.iq, foc.sample_count,
+                                !motion && elapsed >= FOC_SPEED_TEST_RAMP_MS);
+      if (!motion && (s->rise_ms == UINT32_MAX) && (rpm >= 0.9f * config->target_rpm))
       {
         s->rise_ms = elapsed;
       }
     }
-    else if (elapsed == FOC_SPEED_TEST_ACTIVE_MS)
+    else if (elapsed == active_ms)
     {
       Foc_Speed_Disable();
     }
@@ -264,23 +328,27 @@ Foc_Test_Result_t Foc_SpeedTest_Run(const Foc_Speed_Config_t *config, Foc_Speed_
       result = FOC_TEST_RESULT_START_FAILED;
       break;
     }
-    if (elapsed < FOC_SPEED_TEST_ACTIVE_MS)
+    if (elapsed < active_ms)
     {
       Foc_Speed_GetData(&speed);
 #if FOC_SPEED_TRACE_ENABLE
-      record_sample(delta, dt_us, enc.rpm_fast, &speed);
+      record_sample(elapsed, delta, dt_us, enc.rpm_fast, fast_peak, &speed);
 #endif
-      if (elapsed >= FOC_SPEED_TEST_RAMP_MS) { accumulate_hold(s, rpm, enc.rpm_fast, iq_ref); }
+      if (motion)
+      {
+        result = Foc_Motion_Observe(&state, s, elapsed, ENC_RPM_SIGN * delta, &speed);
+        if (result != FOC_TEST_RESULT_OK) { break; }
+      }
+      else if (elapsed >= FOC_SPEED_TEST_RAMP_MS) { accumulate_hold(s, rpm, enc.rpm_fast, iq_ref); }
     }
-  }
-  if (result == FOC_TEST_RESULT_OK)
-  {
-    (void)xTaskDelayUntil(&next, pdMS_TO_TICKS(1U));
-    s->elapsed_ms = total_ms;
   }
   Foc_Speed_Disable();
   Foc_Current_Stop();
   Motor_Pwm_WriteCompare(0U, 0U, 0U);
+#if FOC_SPEED_TRACE_ENABLE
+  // 回零段异常时已有 1000 行，也不能把它算成正常完成。公共制动结果仍以最终报告为准。
+  s_control_ok = (result == FOC_TEST_RESULT_OK);
+#endif
   (void)Foc_Current_GetData(&foc);
   s->peak_phase_a = foc.peak_phase_a;
   s->saturated_cycles = foc.saturated_cycles;
@@ -297,4 +365,15 @@ Foc_Test_Result_t Foc_SpeedTest_Run(const Foc_Speed_Config_t *config, Foc_Speed_
     s->iq_ref_mean_a /= count;
   }
   return result;
+}
+
+Foc_Test_Result_t Foc_SpeedTest_Run(const Foc_Speed_Config_t *config, Foc_Speed_Test_Stats_t *s)
+{
+  return run_test(config, s, false);
+}
+
+Foc_Test_Result_t Foc_MotionTest_Run(Foc_Speed_Profile_t profile, Foc_Speed_Test_Stats_t *s)
+{
+  if (!Foc_Speed_MotionAllowed(profile)) { return FOC_TEST_RESULT_START_FAILED; }
+  return run_test(Foc_Speed_Config(profile), s, true);
 }

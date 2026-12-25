@@ -67,23 +67,32 @@ Motor_StartResult_t Motor_Runtime_Start(void)
   result = CURRENT_SENSE_CAL_BUSY;
   for (zero_retry = 0U; zero_retry <= CURRENT_ZERO_RETRY_MAX; zero_retry++)
   {
-    /* 首次采集必须在 PWM 开始前建立窗口。后续重试仍保持三相零占空比，
-     * 重新清空窗口后再采集，前一次未通过的窗口不会参与提交。 */
-    Current_Sense_CalibrationStart(true);
-    if (zero_retry == 0U)
-    {
-      if (DRV8323_PwmStartAll() == 0U)
-      {
-        Current_Sense_CalibrationAbort(CURRENT_SENSE_CAL_FAULT);
-        return MOTOR_START_BLOCKED;
-      }
-    }
-    else
+    // 串口可能等待 DMA 和互斥量。先报告上一次失败，再开始新的 15 ms 校零窗口。
+    if (zero_retry != 0U)
     {
       Dbg_Printf("MOT: zero retry %lu/%u after %s\r\n",
                  (unsigned long)zero_retry, (unsigned)CURRENT_ZERO_RETRY_MAX,
                  Current_Sense_CalResultStr(result));
       vTaskDelay(pdMS_TO_TICKS(2U));
+      if (!Motor_Runtime_CheckAbort())
+      {
+        if (!Motor_Protection_Active()) { return MOTOR_START_BLOCKED; }
+        Motor_Protection_End();
+        return MOTOR_START_CANCELLED;
+      }
+      result = check_rotor(&rotor, false);
+      if (result != CURRENT_SENSE_CAL_OK)
+      {
+        Current_Sense_CalibrationAbort(result);
+        break;
+      }
+    }
+    // 首次必须在 PWM 开始前建立窗口。重试期间保持三相零占空比。
+    Current_Sense_CalibrationStart(true);
+    if ((zero_retry == 0U) && (DRV8323_PwmStartAll() == 0U))
+    {
+      Current_Sense_CalibrationAbort(CURRENT_SENSE_CAL_FAULT);
+      return MOTOR_START_BLOCKED;
     }
 
     // ADC1 中断连续工作。任务每约 2 ms 复核停机请求和转子位置，再决定是否提交。
