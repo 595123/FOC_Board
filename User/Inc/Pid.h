@@ -29,8 +29,12 @@ void Pid_Init(Pid_t *pid, float kp, float ki, float kd);
 void Pid_SetSetpoint(Pid_t *pid, float setpoint);
 void Pid_SetOutputLimits(Pid_t *pid, float upper, float lower);
 
-// 根据反馈值计算一次 PID 输出。积分采用梯形法，输出限幅时按 Ki>0 反算扣除多余积分。
+// 根据反馈值计算一次 PID 输出。积分采用梯形法，Ki>0 时只扣除本拍推向饱和的多余积分。
 float Pid_Update(Pid_t *pid, float feedback);
+
+// 传感器有时间戳时由调用者提供采样间隔，单位 s。失败返回 NaN，不提交状态。
+// 两种时间基准不要在同一轮混用。
+float Pid_UpdateWithDt(Pid_t *pid, float feedback, float dt_s);
 
 // 取得当前积分项输出（Ki×integral_error），用于遥测或调试观察。
 float Pid_GetIntegralOutput(const Pid_t *pid);

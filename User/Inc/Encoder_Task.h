@@ -14,6 +14,8 @@ extern "C" {
 #define ENC_SPEED_PERIOD_MS 10U
 // 10 kHz 原始角每 5 帧生成一次低延迟测速结果，更新率 2 kHz，时间窗 0.5 ms。
 #define ENC_FAST_SPEED_SAMPLES 5U
+#define ENC_RPM_SIGN (-1) // 本装配开环正转时，原始机械角减小
+#define ENC_MAX_AGE_MS 2U // ADC 中断和任务共用的角度最大允许年龄
 
 // 当前确认的固定电角度偏置。每次 enc foccal 仍测量并报告本次偏置，
 // 但实际角度换算固定使用此值，避免上电吸合重复性改变控制坐标系。
@@ -23,14 +25,18 @@ extern "C" {
 #define ENC_ANGLE_FILTER_TAU_MS 2.0f
 #define ENC_SPEED_FILTER_TAU_MS 20.0f
 
-// 角度由 TIM7 触发的 10 kHz SPI DMA 连续采样，任务每 1 ms 更新显示和测速，每 1 s 读诊断寄存器
+// 角度由 TIM7 触发的 10 kHz SPI DMA 连续采样，任务每 1 ms 更新显示和测速，电流环空闲时每秒读诊断寄存器
 typedef struct
 {
   float angle_display_deg; // 圆周中值与低通后的机械角度，仅用于显示，[0, 360) 度
   float angle_raw_deg;     // 最近一次 CRC 正确帧的原始机械角度，10 kHz 更新，供控制算法使用，[0, 360) 度
   float rpm;               // 三点中值与低通后的机械转速，正转时为正
   float rpm_raw;           // 当前 10 ms 窗口按实际经过时间计算的原始机械转速，正转时为正
-  float rpm_fast;          // 10 kHz 原始角的 0.5 ms 窗口转速，2 kHz 更新，正转时为正
+  float rpm_fast;          // 每 5 个间隔按实测时间计算，约 0.5 ms，用于超速监视和对照
+  uint32_t angle21;        // 与 sample_cycles 同一帧的原始角，单位为编码器计数
+  uint32_t sample_cycles;  // SPI 发起时间，使用无符号差处理 DWT 回绕
+  uint32_t sample_gaps;    // 两个有效角度帧起点相距超过 1.5 个标称周期的累计次数
+  uint32_t fast_resets;    // 因坏帧或采样中断重建快速测速基准的累计次数
   uint32_t rpm_fast_count; // rpm_fast 已发布次数，用于速度环检查测速是否持续更新
   uint32_t crc_errors;
   uint32_t spi_errors;
@@ -42,6 +48,7 @@ typedef struct
   uint8_t reg00e;
   uint8_t reg113;
   uint8_t valid;           // 本次采样通信、CRC 和芯片状态均正常
+  uint8_t fast_valid;      // 重建基准后收齐一个完整窗口才置位
   uint8_t diagnostics_valid;
 } Encoder_Data_t;
 
@@ -66,6 +73,9 @@ void Encoder_Task(void *argument);
 // 诊断寄存器的有效性由 diagnostics_valid 单独表示。
 // angle_raw_deg 在 CRC 正确时更新；angle_display_deg 只在 valid 为 1 时更新。
 bool Encoder_GetData(Encoder_Data_t *data);
+
+// 仅速度试验调用。返回上次读取以来绝对值最大的短窗转速（保留符号），并开始新窗口。
+bool Encoder_TakeSpeedSample(Encoder_Data_t *data, float *peak_fast_rpm);
 
 // 单字段接口。角度接口明确区分用途：
 // Encoder_GetAngleRawDeg()     最近一次 CRC 正确帧的未滤波原始角，供 FOC 等控制算法使用

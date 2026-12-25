@@ -6,6 +6,7 @@ extern "C" {
 #endif
 
 #include <stdint.h>
+#include "Foc_Speed.h"
 
 // 单槽请求按数值区分普通启停、投运和闭环试验；不是可排队的命令历史。
 typedef enum
@@ -20,11 +21,16 @@ typedef enum
   MOTOR_REQUEST_FOC_SPEED
 } Motor_Request_t;
 
-// 仅由电机任务调用：原子取走待处理请求和按键变化，并应用停止优先规则。
-Motor_Request_t Motor_Request_Take(uint8_t running);
+typedef struct
+{
+  Motor_Request_t type;
+  uint8_t iq_step;
+  Foc_Speed_Profile_t speed_profile;
+} Motor_Command_t;
 
-// 取出最近一次接受的 iqstep 档位；调用时机在 Motor_Request_Take 取走请求之后。
-uint8_t Motor_Request_GetIqStep(void);
+// 空闲时原子取走请求和参数并登记忙状态。运行中只处理停止。
+Motor_Command_t Motor_Request_TakeIdle(void);
+bool Motor_Request_StopRequested(void);
 
 #ifdef __cplusplus
 }

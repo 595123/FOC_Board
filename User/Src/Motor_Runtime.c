@@ -50,7 +50,7 @@ Motor_StartResult_t Motor_Runtime_Start(void)
   while ((result == CURRENT_SENSE_CAL_OK) && ((uint32_t)(HAL_GetTick() - start_ms) < OL_STILL_MS))
   {
     vTaskDelay(pdMS_TO_TICKS(2U));
-    if (Motor_Request_Take(1U) == MOTOR_REQUEST_STOP) { return MOTOR_START_CANCELLED; }
+    if (Motor_Request_StopRequested()) { return MOTOR_START_CANCELLED; }
     result = check_rotor(&rotor, false);
   }
   if (result != CURRENT_SENSE_CAL_OK)
@@ -92,7 +92,7 @@ Motor_StartResult_t Motor_Runtime_Start(void)
       vTaskDelay(pdMS_TO_TICKS(2U));
       if (DRV8323_FaultActive()) { Motor_Protection_Trip(MOTOR_DRIVER_FAULT); }
       if (!Motor_Protection_Active()) { return MOTOR_START_BLOCKED; }
-      if (Motor_Request_Take(1U) == MOTOR_REQUEST_STOP)
+      if (Motor_Request_StopRequested())
       {
         Current_Sense_CalibrationAbort(CURRENT_SENSE_CAL_NONE);
         Motor_Protection_End();
@@ -107,8 +107,7 @@ Motor_StartResult_t Motor_Runtime_Start(void)
       result = Current_Sense_CalibrationPoll();
     } while (result == CURRENT_SENSE_CAL_BUSY);
 
-    if ((result == CURRENT_SENSE_CAL_OK) ||
-        (result != CURRENT_SENSE_CAL_UNSTABLE) ||
+    if ((result != CURRENT_SENSE_CAL_UNSTABLE) ||
         (zero_retry >= CURRENT_ZERO_RETRY_MAX))
     {
       break;
@@ -125,7 +124,7 @@ Motor_StartResult_t Motor_Runtime_Start(void)
   vTaskDelay(pdMS_TO_TICKS(2U));
   if (DRV8323_FaultActive()) { Motor_Protection_Trip(MOTOR_DRIVER_FAULT); }
   if (!Motor_Protection_Active()) { return MOTOR_START_BLOCKED; }
-  if (Motor_Request_Take(1U) == MOTOR_REQUEST_STOP)
+  if (Motor_Request_StopRequested())
   {
     Motor_Protection_End();
     return MOTOR_START_CANCELLED;
@@ -162,19 +161,18 @@ uint8_t Motor_Runtime_CheckAbort(void)
   {
     return 0U;
   }
-  if (Motor_Request_Take(1U) == MOTOR_REQUEST_STOP)
+  if (Motor_Request_StopRequested())
   {
     return 0U;
   }
   return 1U;
 }
 
-// FOC 闭环试验公共启动前检查，先置试验状态再核对板级、ADC 和 RAM 标定。
+// FOC 闭环试验公共启动前检查，请求出队时已置忙，这里核对板级、ADC 和 RAM 标定。
 Motor_Fault_t Motor_Runtime_FocTestPrepare(Encoder_FocCalibration_t *calibration)
 {
   Motor_Fault_t fault = Motor_Protection_BoardStatus();
 
-  g_ol_state = 5U;
   if ((fault == MOTOR_OK) && (Current_Sense_IsAdcReady() == 0U))
   {
     fault = MOTOR_CURRENT_ADC;
@@ -206,6 +204,8 @@ Motor_Fault_t Motor_Runtime_FocTestFinish(void)
     }
   }
   Motor_Protection_End();
+  // 制动期间按下的停止键也必须消费，避免返回空闲后被当成下一次启动。
+  (void)Motor_Request_StopRequested();
   fault = Motor_Protection_Fault();
   g_ol_freq_mhz = 0;
   g_ol_state = (fault == MOTOR_OK) ? 0U : 3U;

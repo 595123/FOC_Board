@@ -9,6 +9,7 @@ extern "C" {
 #include <stdbool.h>
 #include "Motor_Config.h"
 #include "Foc_Vf.h"
+#include "Foc_Speed.h"
 #include "Motor_Runtime.h"
 #include "Motor_Pwm.h"
 #include "Enc_FocCommissioning.h"
@@ -41,7 +42,7 @@ bool Motor_OpenLoop_RequestFocCurrentTest(void);
 // foc iqstep 1|2|3：对应 0.03/0.05/0.08 A 固定 q 轴电流短脉冲。
 bool Motor_OpenLoop_RequestFocIqStep(uint8_t step_index);
 // foc speedtest：首轮有限时长低速速度 PI 试验。
-bool Motor_OpenLoop_RequestFocSpeedTest(void);
+bool Motor_OpenLoop_RequestFocSpeedTest(Foc_Speed_Profile_t profile);
 
 // 修改普通 V/f 目标电频率，Hz；编码器自校准时可把转速调到指定区间。
 void Motor_OpenLoop_SetFreq(float hz);

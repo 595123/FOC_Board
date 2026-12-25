@@ -23,10 +23,16 @@ void Foc_Report_CalibrationResult(Foc_Cal_Result_t result, Motor_Fault_t fault,
 {
   if ((result == FOC_CAL_RESULT_OK) && (fault == MOTOR_OK))
   {
+    // 一行有 5 个两位小数，超出 Dbg_FmtX2 的 4 个轮换缓冲区。
+    char align[DBG_VALUE_SIZE], span[DBG_VALUE_SIZE], measured[DBG_VALUE_SIZE];
+    char used[DBG_VALUE_SIZE], range[DBG_VALUE_SIZE];
+    Dbg_FormatFixed(align, sizeof(align), align_deg, 2U);
+    Dbg_FormatFixed(span, sizeof(span), align_span_deg, 2U);
+    Dbg_FormatFixed(measured, sizeof(measured), electrical_offset_deg, 2U);
+    Dbg_FormatFixed(used, sizeof(used), ENCODER_FOC_INITIAL_OFFSET_DEG, 2U);
+    Dbg_FormatFixed(range, sizeof(range), offset_range_deg, 2U);
     Dbg_Printf("ENC_FOC OK dir=%d travel=%s deg align=%s deg span=%s deg offset_meas=%s deg offset_use=%s deg range=%s deg n=%u pole_pairs=%u\r\n",
-               (int)direction, Dbg_FmtX1(travel_deg), Dbg_FmtX2(align_deg),
-               Dbg_FmtX2(align_span_deg), Dbg_FmtX2(electrical_offset_deg),
-               Dbg_FmtX2(ENCODER_FOC_INITIAL_OFFSET_DEG), Dbg_FmtX2(offset_range_deg),
+               (int)direction, Dbg_FmtX1(travel_deg), align, span, measured, used, range,
                (unsigned)FOC_CAL_MULTI_POSITIONS,
                (unsigned)MOTOR_POLE_PAIRS);
   }
@@ -373,25 +379,31 @@ void Foc_Report_SpeedBlocked(Motor_Fault_t fault)
              Motor_Protection_Name(fault));
 }
 
-void Foc_Report_SpeedStart(void)
+void Foc_Report_SpeedStart(const Foc_Speed_Config_t *config)
 {
   char target[DBG_VALUE_SIZE], kp[DBG_VALUE_SIZE], ki[DBG_VALUE_SIZE];
   char limit[DBG_VALUE_SIZE], guard[DBG_VALUE_SIZE];
 
-  Dbg_FormatFixed(target, sizeof(target), FOC_SPEED_TEST_TARGET_RPM, 1U);
-  Dbg_FormatFixed(kp, sizeof(kp), FOC_SPEED_KP_A_PER_RPM, 3U);
-  Dbg_FormatFixed(ki, sizeof(ki), FOC_SPEED_KI_A_PER_RPM_S, 3U);
+  Dbg_FormatFixed(target, sizeof(target), config->target_rpm, 1U);
+  Dbg_FormatFixed(kp, sizeof(kp), config->kp, 6U);
+  Dbg_FormatFixed(ki, sizeof(ki), config->ki, 6U);
   Dbg_FormatFixed(limit, sizeof(limit), FOC_SPEED_IQ_LIMIT_A, 3U);
   Dbg_FormatFixed(guard, sizeof(guard), FOC_SPEED_TEST_MAX_RPM, 1U);
-  Dbg_Printf("FOC_SPD start target=%s rpm Kp=%s Ki=%s A/(rpm.s) Iqlim=+/-%s A ramp/hold=%u/%u ms guard=%s rpm\r\n",
+  Dbg_Printf("FOC_SPD start target=%s rpm Kp=%s Ki=%s A/(rpm.s) Iqlim=+/-%s A ramp/hold=%u/%u ms guard=%s rpm mode=%s fb=%sHz meas=delta1ms\r\n",
              target, kp, ki, limit,
              (unsigned)FOC_SPEED_TEST_RAMP_MS, (unsigned)FOC_SPEED_TEST_HOLD_MS,
-             guard);
+             guard, config->name, Dbg_FmtX1(config->bandwidth_hz));
 }
 
 void Foc_Report_SpeedResult(Foc_Test_Result_t result, Motor_Fault_t fault,
                             uint32_t fault_count, const Foc_Speed_Test_Stats_t *stats)
 {
+  Dbg_Printf("FOC_SPD obs dt_us=%lu/%lu fast_rms=%s fast_min=%s fast_max=%s peak2k=%s gaps=%lu crc=%lu spi=%lu reset=%lu\r\n",
+             (unsigned long)stats->min_dt_us, (unsigned long)stats->max_dt_us,
+             Dbg_FmtX2(stats->fast_rms_error_rpm), Dbg_FmtX2(stats->fast_min_rpm),
+             Dbg_FmtX2(stats->fast_max_rpm), Dbg_FmtX2(stats->fast_peak_rpm),
+             (unsigned long)stats->sample_gaps, (unsigned long)stats->crc_errors,
+             (unsigned long)stats->spi_errors, (unsigned long)stats->fast_resets);
   if (fault != MOTOR_OK)
   {
     Dbg_Printf("FOC_SPD stop by %s (faults=%lu) phase_peak=%s A\r\n",
@@ -434,8 +446,8 @@ void Foc_Report_SpeedResult(Foc_Test_Result_t result, Motor_Fault_t fault,
   }
   else if (result == FOC_TEST_RESULT_OVERSPEED)
   {
-    Dbg_Printf("FOC_SPD stopped: rpm_fast=%s rpm_raw=%s exceeded %s rpm at %lu ms peak=%s A\r\n",
-               Dbg_FmtX2(stats->exit_rpm), Dbg_FmtX2(stats->exit_raw_rpm),
+    Dbg_Printf("FOC_SPD stopped: rpm=%s fast=%s raw=%s exceeded %s rpm at %lu ms peak=%s A\r\n",
+               Dbg_FmtX2(stats->exit_rpm), Dbg_FmtX2(stats->exit_fast_rpm), Dbg_FmtX2(stats->exit_raw_rpm),
                Dbg_FmtX1(FOC_SPEED_TEST_MAX_RPM), (unsigned long)stats->elapsed_ms,
                Dbg_FmtX2(stats->peak_phase_a));
   }
@@ -444,9 +456,14 @@ void Foc_Report_SpeedResult(Foc_Test_Result_t result, Motor_Fault_t fault,
     Dbg_Printf("FOC_SPD cancelled by key or software request at %lu ms\r\n",
                (unsigned long)stats->elapsed_ms);
   }
+  else if (result == FOC_TEST_RESULT_TIMING)
+  {
+    Dbg_Printf("FOC_SPD failed: missed tick or invalid sample interval at %lu ms\r\n",
+               (unsigned long)stats->elapsed_ms);
+  }
   else if (result == FOC_TEST_RESULT_ENCODER_FAILED)
   {
-    Dbg_Printf("FOC_SPD failed: encoder invalid, fast speed stale or current loop stopped at %lu ms\r\n",
+    Dbg_Printf("FOC_SPD failed: encoder invalid, fast speed stale or reset at %lu ms\r\n",
                (unsigned long)stats->elapsed_ms);
   }
   else if (result == FOC_TEST_RESULT_PROTECTION)

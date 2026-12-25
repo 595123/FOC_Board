@@ -4,7 +4,7 @@
 #include "Encoder_Task.h"
 #include "Current_Sense.h"
 #include "Foc_Current.h"
-#include "Foc_Speed.h"
+#include "Foc_SpeedTest.h"
 #include "Motor_Protection.h"
 #include "DRV8323.h"
 #include "MT6835.h"
@@ -106,6 +106,7 @@ void Telemetry_Task(void *argument)
     }
     else
     {
+      Foc_SpeedTest_ServiceTrace();
       slot = (slot + skipped) % 10U;
       print_diagnostics(s_print_mask, slot);
       slot = (slot + 1U) % 10U;
@@ -169,7 +170,7 @@ static void print_encoder(void)
     Dbg_FormatFixed(rpm, sizeof(rpm), data.rpm, 1U);
   }
   // 采样率是独立诊断量，芯片状态报警时也显示最近一次实测结果。
-  // 显示值 = 实测采样率 / 100，保留两位小数，例如 9998 Hz 显示为 99.98。
+  // 保留旧版 rate 的百分之一缩放，避免改变现有上位机的解析规则。
   Dbg_FormatFixed(rate, sizeof(rate), data.sample_rate_hz / 100.0f, 2U);
 
   // disp 为滤波后的显示角度，raw 为未滤波原始角度。
@@ -266,26 +267,26 @@ static void print_foc(void)
 static void print_speed(void)
 {
   Foc_Speed_Data_t speed;
-  Foc_Current_Data_t current;
   char target[DBG_VALUE_SIZE], feedback[DBG_VALUE_SIZE], error[DBG_VALUE_SIZE];
   char iq_ref[DBG_VALUE_SIZE], p_out[DBG_VALUE_SIZE], i_out[DBG_VALUE_SIZE];
   char iq_actual[DBG_VALUE_SIZE];
 
   Foc_Speed_GetData(&speed);
-  (void)Foc_Current_GetData(&current);
   Dbg_FormatFixed(target, sizeof(target), speed.target_rpm, 2U);
   Dbg_FormatFixed(feedback, sizeof(feedback), speed.feedback_rpm, 2U);
   Dbg_FormatFixed(error, sizeof(error), speed.error_rpm, 2U);
   Dbg_FormatFixed(iq_ref, sizeof(iq_ref), speed.iq_ref_a, 3U);
   Dbg_FormatFixed(p_out, sizeof(p_out), speed.p_output_a, 3U);
   Dbg_FormatFixed(i_out, sizeof(i_out), speed.i_output_a, 3U);
-  Dbg_FormatFixed(iq_actual, sizeof(iq_actual), current.iq, 3U);
+  Foc_Current_Data_t current;
+  (void)Foc_Current_GetData(&current);
+  Dbg_FormatFixed(iq_actual, sizeof(iq_actual), speed.enabled ? speed.iq_before_a : current.iq, 3U);
   Dbg_Printf("SPD en=%u n=%lu sp=%s rpm=%s err=%s iqref=%s p=%s i=%s iq=%s lim=%lu sat=%lu fc=%lu\r\n",
              (unsigned)speed.enabled, (unsigned long)speed.update_count,
              target, feedback, error, iq_ref, p_out, i_out, iq_actual,
              (unsigned long)speed.limit_cycles,
              (unsigned long)current.saturated_cycles,
-             (unsigned long)current.sample_count);
+             (unsigned long)(speed.enabled ? speed.current_count : current.sample_count));
 }
 #endif
 

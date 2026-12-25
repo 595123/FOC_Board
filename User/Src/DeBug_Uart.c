@@ -290,7 +290,7 @@ bool Dbg_VofaPrintf(const char *fmt, ...)
 
 void Dbg_FormatFixed(char *buffer, size_t size, float value, uint8_t decimals)
 {
-  static const uint32_t scales[] = {1U, 10U, 100U, 1000U};
+  static const uint32_t scales[] = {1U, 10U, 100U, 1000U, 10000U, 100000U, 1000000U};
   uint32_t scale;
   uint32_t rounded;
   float scaled;

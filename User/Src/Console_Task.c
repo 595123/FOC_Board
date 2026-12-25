@@ -3,7 +3,7 @@
 #include "Telemetry_Task.h"
 #include "Motor_Protection.h"
 #include "motor_openloop.h"
-#include "Foc_Speed.h"
+#include "Foc_SpeedTest.h"
 #include "FreeRTOS.h"
 #include "task.h"
 
@@ -129,14 +129,14 @@ static void handle_foc(char *cursor)
 
   if (operation == NULL)
   {
-    Dbg_Printf("ERR usage: foc curtest|iqstep 1|2|3|speedtest|stop\r\n");
+    Dbg_Printf("ERR usage: foc curtest|iqstep 1|2|3|speedtest [base|slow]|trace|stop\r\n");
     return;
   }
   if (text_equals(operation, "curtest") != 0U)
   {
     if (next_token(&cursor) != NULL)
     {
-      Dbg_Printf("ERR usage: foc curtest|iqstep 1|2|3|speedtest|stop\r\n");
+      Dbg_Printf("ERR usage: foc curtest|iqstep 1|2|3|speedtest [base|slow]|trace|stop\r\n");
       return;
     }
     if (Motor_OpenLoop_RequestFocCurrentTest())
@@ -174,26 +174,43 @@ static void handle_foc(char *cursor)
   }
   else if (text_equals(operation, "speedtest") != 0U)
   {
-    if (next_token(&cursor) != NULL)
+    Foc_Speed_Profile_t profile = FOC_SPEED_CONFIGURED;
+    char *mode = next_token(&cursor);
+    if (mode != NULL)
     {
-      Dbg_Printf("ERR usage: foc speedtest\r\n");
-      return;
+      if (text_equals(mode, "base")) { profile = FOC_SPEED_BASE; }
+      else if (text_equals(mode, "slow")) { profile = FOC_SPEED_SLOW; }
+      else { Dbg_Printf("ERR usage: foc speedtest [base|slow]\r\n"); return; }
+      if (next_token(&cursor) != NULL)
+      {
+        Dbg_Printf("ERR usage: foc speedtest [base|slow]\r\n");
+        return;
+      }
     }
-    if (Motor_OpenLoop_RequestFocSpeedTest())
+    if (Motor_OpenLoop_RequestFocSpeedTest(profile))
     {
-      Dbg_Printf("FOC_SPD queued, target=%s rpm, motor unloaded\r\n",
-                 Dbg_FmtX1(FOC_SPEED_TEST_TARGET_RPM));
+      const Foc_Speed_Config_t *config = Foc_Speed_Config(profile);
+      Dbg_Printf("FOC_SPD queued mode=%s target=%s rpm, motor unloaded\r\n",
+                 config->name, Dbg_FmtX1(config->target_rpm));
     }
     else
     {
       Dbg_Printf("ERR foc speedtest requires idle motor and encoder calibration\r\n");
     }
   }
+  else if (text_equals(operation, "trace") != 0U)
+  {
+    if (next_token(&cursor) != NULL) { Dbg_Printf("ERR usage: foc trace\r\n"); }
+    else if (!Foc_SpeedTest_RequestTrace())
+    {
+      Dbg_Printf("ERR trace unavailable, requires idle motor and recorded speed test\r\n");
+    }
+  }
   else if (text_equals(operation, "stop") != 0U)
   {
     if (next_token(&cursor) != NULL)
     {
-      Dbg_Printf("ERR usage: foc curtest|iqstep 1|2|3|speedtest|stop\r\n");
+      Dbg_Printf("ERR usage: foc curtest|iqstep 1|2|3|speedtest [base|slow]|trace|stop\r\n");
       return;
     }
     Motor_OpenLoop_RequestStop();
@@ -201,7 +218,7 @@ static void handle_foc(char *cursor)
   }
   else
   {
-    Dbg_Printf("ERR usage: foc curtest|iqstep 1|2|3|speedtest|stop\r\n");
+    Dbg_Printf("ERR usage: foc curtest|iqstep 1|2|3|speedtest [base|slow]|trace|stop\r\n");
   }
 }
 
@@ -467,6 +484,6 @@ static void print_help(void)
   Dbg_Printf("  enc focverify             low-voltage +/- q-axis angle precheck\r\n");
   Dbg_Printf("  foc curtest               small-current closed-loop Id/Iq test\r\n");
   Dbg_Printf("  foc iqstep 1|2|3          single fixed Iq step test\r\n");
-  Dbg_Printf("  foc speedtest             closed-loop low-speed PI test\r\n");
+  Dbg_Printf("  foc speedtest [base|slow] configured / reference / slower reference\r\n  foc trace                 dump last speed test after stop\r\n");
   Dbg_Printf("  foc stop                  request stop of the current test\r\n");
 }

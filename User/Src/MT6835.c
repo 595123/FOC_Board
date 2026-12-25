@@ -24,6 +24,7 @@ static const uint8_t s_angle_tx_frame[MT6835_ANGLE_FRAME_LEN] = {
 };
 static uint8_t s_angle_rx_frame[MT6835_ANGLE_FRAME_LEN];
 static volatile uint8_t s_dma_busy;
+static volatile uint32_t s_dma_start_cycles;
 static volatile uint8_t s_bus_paused;
 static volatile uint8_t s_dma_stream_enabled;
 static MT6835_DmaCallback_t s_dma_callback;
@@ -143,6 +144,7 @@ uint8_t MT6835_Read(MT6835_Sample_t *sample)
   }
 
   parse_angle_frame(rx, sample);
+  sample->start_cycles = 0U;
   return 1U;
 }
 
@@ -174,6 +176,7 @@ void MT6835_DmaTick(void)
   }
 
   s_dma_busy = 1U;
+  s_dma_start_cycles = DWT->CYCCNT;
   HAL_GPIO_WritePin(enc_CSN_GPIO_Port, enc_CSN_Pin, GPIO_PIN_RESET);
   result = HAL_SPI_TransmitReceive_DMA(&hspi1, s_angle_tx_frame,
                                        s_angle_rx_frame, MT6835_ANGLE_FRAME_LEN);
@@ -196,6 +199,7 @@ void HAL_SPI_TxRxCpltCallback(SPI_HandleTypeDef *hspi)
 
   HAL_GPIO_WritePin(enc_CSN_GPIO_Port, enc_CSN_Pin, GPIO_PIN_SET);
   parse_angle_frame(s_angle_rx_frame, &sample);
+  sample.start_cycles = s_dma_start_cycles;
   s_dma_busy = 0U;
   if (s_dma_callback != NULL)
   {

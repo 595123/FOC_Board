@@ -95,7 +95,7 @@ static uint8_t run_sequence(void)
     if (!Motor_Protection_Active()) { return 0U; }
 
     /* 实体按键或软件停止请求。 */
-    if (Motor_Request_Take(1U) == MOTOR_REQUEST_STOP)
+    if (Motor_Request_StopRequested())
     {
       return 1U;
     }
@@ -179,8 +179,8 @@ void Foc_Vf_HandleStartRequest(void)
   uint8_t cal = Current_Sense_CalibrationResult();
   if (started == MOTOR_START_NOT_STILL)
   {
+    (void)Motor_Request_StopRequested();
     g_ol_state = 3U;
-    (void)Motor_Request_Take(1U);
     Dbg_Printf("MOT: start blocked ZERO cal=%s\r\n", Current_Sense_CalResultStr(cal));
     return;
   }
@@ -194,6 +194,7 @@ void Foc_Vf_HandleStartRequest(void)
     if (DRV8323_FaultActive() != 0U) { Motor_Protection_Trip(MOTOR_DRIVER_FAULT); }
   }
   Motor_Protection_End();
+  (void)Motor_Request_StopRequested();
   fault = Motor_Protection_Fault();
   if ((ok == 0U) && (fault == MOTOR_OK))
   {
@@ -206,8 +207,6 @@ void Foc_Vf_HandleStartRequest(void)
   if (fault != MOTOR_OK)
   {
     g_ol_faults++;
-    // 丢弃故障发生前及制动期间积压的启动请求，不自动重启。
-    (void)Motor_Request_Take(1U);
     Dbg_Printf("MOT: stop by %s (faults=%lu) cal=%s\r\n",
                Motor_Protection_Name(fault), (unsigned long)g_ol_faults, Current_Sense_CalResultStr(cal));
   }

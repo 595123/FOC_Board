@@ -46,7 +46,7 @@ void Foc_Report_IqStepResult(Foc_Test_Result_t result, Motor_Fault_t fault,
                              const Foc_Iq_Test_Stats_t *stats);
 
 void Foc_Report_SpeedBlocked(Motor_Fault_t fault);
-void Foc_Report_SpeedStart(void);
+void Foc_Report_SpeedStart(const Foc_Speed_Config_t *config);
 void Foc_Report_SpeedResult(Foc_Test_Result_t result, Motor_Fault_t fault,
                             uint32_t fault_count, const Foc_Speed_Test_Stats_t *stats);
 

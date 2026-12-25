@@ -32,9 +32,20 @@ typedef enum
 typedef struct
 {
   uint32_t angle21;  //0 ~ 2^21-1
+  uint32_t start_cycles; // DMA 帧拉低 CS 时的 DWT 周期数，阻塞读取时为 0
   uint8_t status;    //STATUS[2:0]，可同时出现多个报警位
   uint8_t crc_ok;
 } MT6835_Sample_t;
+
+// 相邻位置的转角小于半圈。先做整数差，避免跨零时把一圈误认为速度尖峰。
+static inline int32_t MT6835_DeltaCounts(uint32_t current, uint32_t previous)
+{
+  const int32_t turn = (int32_t)MT6835_ANGLE_MAX;
+  int32_t delta = (int32_t)current - (int32_t)previous;
+  if (delta > turn / 2) { delta -= turn; }
+  else if (delta < -turn / 2) { delta += turn; }
+  return delta;
+}
 
 // 扫描采样完成回调，在 SPI/DMA 中断上下文执行。
 // transfer_ok 为 0 时表示 DMA 传输或 SPI 外设出错，sample 为 NULL。

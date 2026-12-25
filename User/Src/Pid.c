@@ -42,57 +42,54 @@ void Pid_SetOutputLimits(Pid_t *pid, float upper, float lower)
 
 float Pid_Update(Pid_t *pid, float feedback)
 {
-  float error;
-  float dt;
-  float error_derivative;
-  float next_integral;
-  float proportional;
-  float integral;
-  float derivative;
-  float unsaturated;
-  float output;
-
-  if (pid == NULL)
-  {
-    return 0.0f;
-  }
-  // 非有限反馈或设定值不推进状态，避免把 NaN 写入积分器后再恢复。
-  if (!isfinite(feedback) || !isfinite(pid->setpoint))
-  {
-    return pid->last_output;
-  }
-
-  error = pid->setpoint - feedback;
+  if (pid == NULL) { return 0.0f; }
   TickType_t now = xTaskGetTickCount();
   TickType_t elapsed_ticks = now - pid->previous_tick;
-  dt = (float)elapsed_ticks / (float)configTICK_RATE_HZ;
-  if (dt <= 0.0f)
+  if (elapsed_ticks == 0U) { return pid->last_output; }
+  float output = Pid_UpdateWithDt(pid, feedback, (float)elapsed_ticks / (float)configTICK_RATE_HZ);
+  if (!isfinite(output)) { return pid->last_output; }
+  pid->previous_tick = now;
+  return output;
+}
+
+float Pid_UpdateWithDt(Pid_t *pid, float feedback, float dt)
+{
+  if ((pid == NULL) || !isfinite(feedback) || !isfinite(pid->setpoint) ||
+      !isfinite(dt) || (dt <= 0.0f))
   {
-    // 同一 tick 内重复调用时保持上次输出，不能除以零或重复积分。
-    return pid->last_output;
+    return NAN;
   }
 
+  float error = pid->setpoint - feedback;
+  float error_derivative, next_integral, proportional, integral, derivative;
+  float unsaturated, output;
   error_derivative = (error - pid->previous_error) / dt;
   next_integral = pid->integral_error + (error + pid->previous_error) * dt * 0.5f; // 梯形积分
   proportional = pid->kp * error;
   integral = pid->ki * next_integral;
   derivative = pid->kd * error_derivative;
   unsaturated = proportional + integral + derivative;
+  if (!isfinite(unsaturated)) { return NAN; }
   output = unsaturated;
   if (output < pid->output_min) { output = pid->output_min; }
   if (output > pid->output_max) { output = pid->output_max; }
   if (pid->ki > 0.0f)
   {
-    // 反算法抗饱和：把被限幅器削掉的输出换算回积分状态，避免给定不可达时积分越积越大。
-    next_integral -= (unsaturated - output) / pid->ki;
+    // 只退回本拍推向饱和的那部分积分。瞬时 P 项越限时不能反向灌入一大笔积分。
+    float increment = pid->ki * (next_integral - pid->integral_error);
+    float excess = unsaturated - output;
+    if (((excess > 0.0f) && (increment > 0.0f)) ||
+        ((excess < 0.0f) && (increment < 0.0f)))
+    {
+      if (fabsf(excess) >= fabsf(increment)) { next_integral = pid->integral_error; }
+      else { next_integral -= excess / pid->ki; }
+    }
   }
   if (!isfinite(output) || !isfinite(next_integral))
   {
-    // 增益或中间量异常时不提交坏状态，保持上次安全输出。
-    return pid->last_output;
+    return NAN;
   }
 
-  pid->previous_tick = now;
   pid->previous_error = error;
   pid->integral_error = next_integral;
   pid->last_output = output;

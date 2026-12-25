@@ -30,9 +30,9 @@ void Dbg_UartIrqHandler(void);
 
 #define DBG_VALUE_SIZE 16U
 
-//调用者提供缓冲区，支持多任务。decimals 支持 0、1、2、3
+//调用者提供缓冲区，支持多任务。decimals 支持 0～6
 //四舍五入并保留负号，特殊值输出 nan / inf / -inf，超出范围输出 ovf
-//有限数的 decimals 超过 3 时输出 fmt
+//有限数的 decimals 超过 6 时输出 fmt
 //size 大于 0 时保证以 '\0' 结尾，推荐使用 DBG_VALUE_SIZE 字节
 void Dbg_FormatFixed(char *buffer, size_t size, float value, uint8_t decimals);
 

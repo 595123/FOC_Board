@@ -1,6 +1,7 @@
 // 编码器任务负责采样、有效性检查、测速和数据发布，SPI 协议放在 MT6835.c
 #include "Encoder_Task.h"
 #include "MT6835.h"
+#include "Foc_Current.h"
 #include "Signal_filter.h"
 #include "tim.h"
 #include "main.h"
@@ -11,9 +12,6 @@
 
 #define ENC_DIAGNOSTIC_PERIOD_MS 1000U
 #define ENC_MAX_SAMPLE_GAP_MS 20U
-#define ENC_HALF_TURN ((int32_t)(MT6835_ANGLE_MAX / 2U))
-// 编码器角度递增方向与开环相序的正转方向相反，对外转速统一取反，正转输出为正。
-#define ENC_RPM_SIGN (-1.0f)
 
 typedef struct
 {
@@ -33,16 +31,16 @@ typedef struct
 } Encoder_Speed_t;
 
 static volatile Encoder_Data_t s_data;
-static volatile uint32_t s_angle21;
 static volatile Encoder_FocCalibration_t s_foc_calibration;
+static volatile float s_fast_peak_rpm;
 static uint32_t s_fast_previous_angle;
-static int32_t s_fast_delta_sum;
+static uint32_t s_fast_start_cycles;
 static uint8_t s_fast_have_previous;
 static uint8_t s_fast_sample_count;
 
 static void encoder_dma_sample(uint8_t transfer_ok, const MT6835_Sample_t *sample);
 static void encoder_fast_speed_reset(void);
-static void encoder_fast_speed_update(uint32_t angle);
+static void encoder_fast_speed_update(uint32_t angle, uint32_t cycles);
 static void update_angle_display(Encoder_AngleFilter_t *filter, float raw_angle, TickType_t now, float *display_angle);
 static void update_speed(Encoder_Speed_t *speed, uint32_t angle, TickType_t now, Encoder_Data_t *data);
 static void read_diagnostics(void);
@@ -65,47 +63,37 @@ static void encoder_fast_speed_reset(void)
 {
   s_fast_have_previous = 0U;
   s_fast_sample_count = 0U;
-  s_fast_delta_sum = 0;
   s_data.rpm_fast = 0.0f;
+  s_data.fast_valid = 0U;
+  s_data.fast_resets++;
 }
 
-// 在 10 kHz 原始角回调中逐帧累加整数增量，避免任务调度周期限制测速带宽。
-static void encoder_fast_speed_update(uint32_t angle)
+// 取首尾真实 SPI 发起时间。寄存器访问跳过触发、ADC 抢占时，5 帧不一定等于 500 us。
+static void encoder_fast_speed_update(uint32_t angle, uint32_t cycles)
 {
-  int32_t delta;
-
-  if (s_fast_have_previous == 0U)
+  if (s_fast_have_previous != 0U)
   {
-    s_fast_previous_angle = angle;
-    s_fast_have_previous = 1U;
-    s_fast_sample_count = 0U;
-    s_fast_delta_sum = 0;
-    s_data.rpm_fast = 0.0f;
-    return;
-  }
-
-  delta = (int32_t)angle - (int32_t)s_fast_previous_angle;
-  if (delta > ENC_HALF_TURN)
-  {
-    delta -= (int32_t)MT6835_ANGLE_MAX;
-  }
-  else if (delta < -ENC_HALF_TURN)
-  {
-    delta += (int32_t)MT6835_ANGLE_MAX;
+    if (++s_fast_sample_count < ENC_FAST_SPEED_SAMPLES) { return; }
+    uint32_t elapsed = cycles - s_fast_start_cycles;
+    if ((elapsed == 0U) || (elapsed > SystemCoreClock / 1000U))
+    {
+      encoder_fast_speed_reset();
+    }
+    else
+    {
+      int32_t delta = MT6835_DeltaCounts(angle, s_fast_previous_angle);
+      s_data.rpm_fast = (float)(ENC_RPM_SIGN * delta) *
+                        (60.0f / (float)MT6835_ANGLE_MAX) * (float)SystemCoreClock / (float)elapsed;
+      // 外环频率低于快速测速频率。未被外环直接读到的半拍也要参与超速保护。
+      if (fabsf(s_data.rpm_fast) > fabsf(s_fast_peak_rpm)) { s_fast_peak_rpm = s_data.rpm_fast; }
+      s_data.rpm_fast_count++;
+      s_data.fast_valid = 1U;
+    }
   }
   s_fast_previous_angle = angle;
-  s_fast_delta_sum += delta;
-  s_fast_sample_count++;
-
-  if (s_fast_sample_count >= ENC_FAST_SPEED_SAMPLES)
-  {
-    // 5 个相邻角度差首尾相消，时间窗为 5/10000 s；方向符号与 rpm_raw 一致。
-    s_data.rpm_fast = ENC_RPM_SIGN * (float)s_fast_delta_sum * (60.0f * (float)ENC_SAMPLE_RATE_HZ) /
-                      ((float)MT6835_ANGLE_MAX * (float)ENC_FAST_SPEED_SAMPLES);
-    s_data.rpm_fast_count++;
-    s_fast_delta_sum = 0;
-    s_fast_sample_count = 0U;
-  }
+  s_fast_start_cycles = cycles;
+  s_fast_have_previous = 1U;
+  s_fast_sample_count = 0U;
 }
 
 static void encoder_dma_sample(uint8_t transfer_ok, const MT6835_Sample_t *sample)
@@ -127,14 +115,27 @@ static void encoder_dma_sample(uint8_t transfer_ok, const MT6835_Sample_t *sampl
   }
 
   // 通信和 CRC 正确时更新原始角；状态位有效才认为本轮可用于控制。
-  s_data.angle_raw_deg = MT6835_AngleDeg(sample->angle21);
-  s_angle21 = sample->angle21;
+  // ADC 优先级高于 DMA。角度、时间、状态必须一起生效，不能把报警帧配上上一帧的 valid。
+  if ((s_data.valid != 0U) &&
+      ((uint32_t)(sample->start_cycles - s_data.sample_cycles) >
+       (3U * (SystemCoreClock / ENC_SAMPLE_RATE_HZ)) / 2U))
+  {
+    s_data.sample_gaps++;
+  }
+  float angle_deg = MT6835_AngleDeg(sample->angle21);
+  uint32_t now = HAL_GetTick();
+  uint32_t mask = __get_PRIMASK();
+  __disable_irq();
+  s_data.angle_raw_deg = angle_deg;
+  s_data.angle21 = sample->angle21;
+  s_data.sample_cycles = sample->start_cycles;
   s_data.status = sample->status;
-  s_data.sample_ms = HAL_GetTick();
+  s_data.sample_ms = now;
   s_data.valid = (sample->status == 0U) ? 1U : 0U;
+  __set_PRIMASK(mask);
   if (s_data.valid != 0U)
   {
-    encoder_fast_speed_update(sample->angle21);
+    encoder_fast_speed_update(sample->angle21, sample->start_cycles);
   }
   else
   {
@@ -163,18 +164,16 @@ void Encoder_Task(void *argument)
   while (1)
   {
     TickType_t now = xTaskGetTickCount();
-    uint32_t angle21;
 
     // 原始角、有效位和错误计数由 DMA 完成中断更新，这里取一次一致快照。
     taskENTER_CRITICAL();
     data = s_data;
-    angle21 = s_angle21;
     taskEXIT_CRITICAL();
 
     if (data.valid != 0U)
     {
       update_angle_display(&angle_filter, data.angle_raw_deg, now, &data.angle_display_deg);
-      update_speed(&speed, angle21, now, &data);
+      update_speed(&speed, data.angle21, now, &data);
     }
     else
     {
@@ -212,7 +211,8 @@ void Encoder_Task(void *argument)
         last_rate_tick = now;
       }
 
-      read_diagnostics();
+      // 闭环工作时保留连续角度流。芯片状态位仍逐帧检查，寄存器诊断在退出后恢复。
+      if (!Foc_Current_IsActive()) { read_diagnostics(); }
       last_diagnostic = now;
     }
 
@@ -270,16 +270,7 @@ static void update_speed(Encoder_Speed_t *speed, uint32_t angle, TickType_t now,
   }
 
   // 跨过 0 度时按最短方向修正增量，避免整圈跳变影响转速。
-  delta = (int32_t)angle - (int32_t)speed->previous_angle;
-  if (delta > ENC_HALF_TURN)
-  {
-    delta -= (int32_t)MT6835_ANGLE_MAX;
-  }
-  else if (delta < -ENC_HALF_TURN)
-  {
-    delta += (int32_t)MT6835_ANGLE_MAX;
-  }
-
+  delta = MT6835_DeltaCounts(angle, speed->previous_angle);
   speed->window_counts += delta;
   speed->previous_angle = angle;
   speed->last_sample = now;
@@ -367,6 +358,17 @@ bool Encoder_GetData(Encoder_Data_t *data)
   *data = s_data;
   taskEXIT_CRITICAL();
 
+  return data->valid != 0U;
+}
+
+bool Encoder_TakeSpeedSample(Encoder_Data_t *data, float *peak_fast_rpm)
+{
+  if (!data || !peak_fast_rpm) { return false; }
+  taskENTER_CRITICAL();
+  *data = s_data;
+  *peak_fast_rpm = s_fast_peak_rpm;
+  s_fast_peak_rpm = 0.0f;
+  taskEXIT_CRITICAL();
   return data->valid != 0U;
 }
 
@@ -469,6 +471,7 @@ uint8_t Encoder_GetElectricalAngleRadFast(float *electrical_rad)
   int8_t direction;
   float offset;
   float mechanical;
+  uint32_t sample_ms;
   float angle;
 
   if (electrical_rad == NULL)
@@ -484,9 +487,11 @@ uint8_t Encoder_GetElectricalAngleRadFast(float *electrical_rad)
   direction = s_foc_calibration.direction;
   offset = s_foc_calibration.electrical_offset_deg;
   mechanical = s_data.angle_raw_deg;
+  sample_ms = s_data.sample_ms;
   __set_PRIMASK(primask);
 
-  if ((valid == 0U) || !isfinite(mechanical) || !isfinite(offset))
+  if ((valid == 0U) || ((uint32_t)(HAL_GetTick() - sample_ms) > ENC_MAX_AGE_MS) ||
+      !isfinite(mechanical) || !isfinite(offset))
   {
     return 0U;
   }

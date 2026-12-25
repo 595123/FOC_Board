@@ -212,7 +212,6 @@ Foc_Test_Result_t Foc_Diagnostics_RunCurrentTest(Foc_Cur_Stats_t *stats)
   (void)Foc_Current_GetData(&foc);
   stats->travel_deg = travel;
   stats->peak_phase_a = foc.peak_phase_a;
-  stats->exit_rpm = run_rpm;
   stats->isr_cycles_max = foc.isr_cycles_max;
   stats->saturated_cycles = foc.saturated_cycles;
   stats->id_samples = samples_d;

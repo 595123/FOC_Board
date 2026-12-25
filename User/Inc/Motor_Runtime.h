@@ -13,7 +13,7 @@ extern "C" {
 #define OL_STILL_MS           20U    // 覆盖编码器两个 10 ms 测速窗口
 #define OL_STILL_MAX_DEG      0.20f  // 相对起始位置的最大机械角偏移，跨 0° 取短弧
 #define OL_STILL_MAX_RPM      2.0f   // 双向检查未滤波的机械转速 rpm_raw
-#define OL_ENCODER_MAX_AGE_MS 2U     // 最近一帧有效角度的最大允许年龄
+#define OL_ENCODER_MAX_AGE_MS ENC_MAX_AGE_MS
 
 typedef enum
 {

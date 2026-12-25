@@ -14,13 +14,12 @@ extern "C" {
 // Kp=目标带宽/理想机械增益，Ki=Kp×积分零点角频率，换电机时随 Kt、J 自动给出初值。
 #define FOC_SPEED_IDEAL_GAIN_RPM_PER_S_PER_A \
   ((MOTOR_TORQUE_CONSTANT_NM_PER_A / MOTOR_ROTOR_INERTIA_KG_M2) * (60.0f / 6.28318530718f))
-// 第六轮曾按第五轮完整轨迹把Kp从约0.004515提高到约0.005189 A/rpm（比例带宽67.0→77.0 Hz，积分零点2.65×44.5/77 Hz，Ki保持）。
-// 用户自行烧录后三轮RMS为1.85/1.78/2.97 rpm（均2.20，仅比第五轮2.29降3.9%），只有第一轮明显改善，第二、三轮分别回退25.4%和2.4%。
-// 第六轮第二轮后300 ms std回升到约2.26 rpm，摘要峰值21.69 rpm、iqref最小-0.034 A；第三轮peak_phase 0.19 A、RMS2.97 rpm；均未触发硬件保护但越过预设预警。
-// 1 ms峰值比100 Hz轨迹最高值高2.52/6.87/1.37 rpm，均3.59、最坏6.87，超过第五轮均2.48、最坏3.15的停线；不能继续加Kp或放宽保护。
-// 因此源码回退到已实测最佳的第五轮参数：Kp≈0.00451529 A/rpm、Ki仍约0.049934 A/(rpm·s)、Kd=0；先做高采样同步诊断，不再盲升比例增益。
+// 无参数的 foc speedtest 沿用用户当前档。零点跟随带宽变化，单改带宽时 Ki 不变。
+// 2.65 Hz × 44.5 Hz 来源于历史积分增益。要独立调整 Ki，只改这个乘积。
 #define FOC_SPEED_PROPORTIONAL_BANDWIDTH_HZ  100.0f
-#define FOC_SPEED_INTEGRAL_ZERO_HZ            (2.65f * 44.5f / 100.0f)
+#define FOC_SPEED_INTEGRAL_PRODUCT_HZ2       (2.65f * 44.5f)
+#define FOC_SPEED_INTEGRAL_ZERO_HZ \
+  (FOC_SPEED_INTEGRAL_PRODUCT_HZ2 / FOC_SPEED_PROPORTIONAL_BANDWIDTH_HZ)
 #define FOC_SPEED_OMEGA_RAD_S (6.28318530718f * FOC_SPEED_PROPORTIONAL_BANDWIDTH_HZ)
 #define FOC_SPEED_TEST_TARGET_RPM        10.0f   // 低速试验目标机械转速，rpm
 #define FOC_SPEED_KP_A_PER_RPM (FOC_SPEED_OMEGA_RAD_S / FOC_SPEED_IDEAL_GAIN_RPM_PER_S_PER_A) // 比例系数，A/rpm
@@ -34,16 +33,44 @@ extern "C" {
 #define FOC_SPEED_TEST_HOLD_MS          700U     // 目标保持及统计窗口，ms
 #define FOC_SPEED_TEST_ZERO_MS          100U     // 结束时给定回零后的等待时间，ms
 #define FOC_SPEED_TEST_MAX_RPM           40.0f   // 速度试验附加超速门限，比常规 60 rpm 更严格
-#define FOC_SPEED_FAST_STALE_LIMIT        5U     // rpm_fast 连续未更新的最大任务周期数
+// 对照档固定第五轮增益，不随当前档调整。slow 只降目标以辨别与转角相关的波动。
+#define FOC_SPEED_BASE_TARGET_RPM       10.0f
+#define FOC_SPEED_BASE_BANDWIDTH_HZ     67.0f
+#define FOC_SPEED_BASE_ZERO_HZ          (2.65f * 44.5f / FOC_SPEED_BASE_BANDWIDTH_HZ)
+#define FOC_SPEED_SLOW_TARGET_RPM        8.0f
+#define FOC_SPEED_TEST_ACTIVE_MS (FOC_SPEED_TEST_RAMP_MS + FOC_SPEED_TEST_HOLD_MS)
+#ifndef FOC_SPEED_TRACE_ENABLE
+#define FOC_SPEED_TRACE_ENABLE           1 // 设为 0 可释放 1000 × 10 B 诊断区
+#endif
+
+typedef enum
+{
+  FOC_SPEED_CONFIGURED,
+  FOC_SPEED_BASE,
+  FOC_SPEED_SLOW
+} Foc_Speed_Profile_t;
+
+typedef struct
+{
+  const char *name;
+  float target_rpm;
+  float bandwidth_hz;
+  float kp;
+  float ki;
+} Foc_Speed_Config_t;
+
+const Foc_Speed_Config_t *Foc_Speed_Config(Foc_Speed_Profile_t profile);
 
 typedef struct
 {
   float target_rpm;        // 当前斜坡给定，rpm
-  float feedback_rpm;      // 使用 Encoder_Data_t.rpm_fast，rpm
+  float feedback_rpm;      // 相邻控制拍之间的整段位移 / 实测时间，rpm
   float error_rpm;         // target_rpm - feedback_rpm，rpm
   float iq_ref_a;          // 速度 PI 输出并交给电流内环的 Iq 给定，A
   float p_output_a;        // 比例项，A
   float i_output_a;        // 积分项，A
+  float iq_before_a;       // 下发本拍给定前的最后一个内环样本，A
+  uint32_t current_count;  // 与 iq_before_a 对应的内环序号
   uint32_t update_count;   // 已运行的速度 PI 周期数
   uint32_t limit_cycles;   // 输出达到 ±FOC_SPEED_IQ_LIMIT_A 的周期数
   uint8_t enabled;         // 1 表示速度 PI 正在运行
@@ -65,7 +92,18 @@ typedef struct
   float i_integral_end_a;
   float exit_rpm;
   float exit_raw_rpm;
+  float exit_fast_rpm;
   float peak_phase_a;
+  float fast_min_rpm;
+  float fast_max_rpm;
+  float fast_rms_error_rpm;
+  float fast_peak_rpm;     // 全程所有短窗中绝对值最大的有符号速度
+  uint32_t sample_gaps;
+  uint32_t min_dt_us;
+  uint32_t max_dt_us;
+  uint32_t crc_errors;
+  uint32_t spi_errors;
+  uint32_t fast_resets;
   uint32_t hold_samples;
   uint32_t rise_ms;
   uint32_t speed_limit_cycles;
@@ -75,10 +113,11 @@ typedef struct
 } Foc_Speed_Test_Stats_t;
 
 // 在任务上下文启动一轮速度 PI，会清除上次的比例、积分和限幅统计。
-void Foc_Speed_Begin(void);
+void Foc_Speed_Begin(const Foc_Speed_Config_t *config);
 
 // 设置当前目标并执行一次 PI，返回 Iq 给定，A。仅由电机任务在 1 ms 节拍调用。
-float Foc_Speed_Update(float target_rpm, float feedback_rpm);
+float Foc_Speed_Update(float target_rpm, float feedback_rpm, float dt_s,
+                       float iq_before_a, uint32_t current_count);
 
 // 停止速度 PI 并把发布输出清零；调用者仍需把电流内环给定清零。
 void Foc_Speed_Disable(void);
