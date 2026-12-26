@@ -17,9 +17,7 @@ void Foc_Report_CalibrationBlocked(Motor_Fault_t fault);
 void Foc_Report_CalibrationStart(void);
 void Foc_Report_CalibrationResult(Foc_Cal_Result_t result, Motor_Fault_t fault,
                                   uint32_t fault_count, uint8_t cal_result,
-                                  int8_t direction, float travel_deg, float align_deg,
-                                  float align_span_deg, float electrical_offset_deg,
-                                  float offset_range_deg);
+                                  const Foc_Cal_Stats_t *stats);
 
 void Foc_Report_VerificationBlocked(Motor_Fault_t fault);
 void Foc_Report_VerificationStart(const Encoder_FocCalibration_t *calibration);

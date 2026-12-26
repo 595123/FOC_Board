@@ -1,7 +1,8 @@
 // 编码器方向/偏置标定与低电压 q 轴方向验证，只在电机任务中串行执行。
 #include "Enc_FocCommissioning.h"
 #include "motor_openloop.h"
-#include "DeBug_Uart.h"
+#include "MT6835.h"
+#include "Sense_Task.h"
 #include "Current_Sense.h"
 #include "Encoder_Task.h"
 #include "Motor_Protection.h"
@@ -17,11 +18,8 @@
 static float foc_cal_wrap_deg(float angle_deg)
 {
   angle_deg = fmodf(angle_deg, 360.0f);
-  if (angle_deg < 0.0f)
-  {
-    angle_deg += 360.0f;
-  }
-  return angle_deg;
+  if (angle_deg < 0.0f) { angle_deg += 360.0f; }
+  return angle_deg >= 360.0f ? 0.0f : angle_deg;
 }
 
 static uint8_t foc_cal_read_angle(float *angle_deg)
@@ -40,304 +38,222 @@ static uint8_t foc_cal_read_angle(float *angle_deg)
   return 1U;
 }
 
-/* 以 theta_e=0 的固定电角度矢量吸住转子。先缓慢增加电压，降低突然
- * 施加磁场造成的机械冲击，再保持一段时间让转子稳定。 */
-static uint8_t foc_cal_align_vector(TickType_t *next)
+// 每次开始读取一个基准，随后的各个阶段共用时基及采样序号。运行期间不等串口。
+typedef struct
 {
-  const float k_max = (FOC_CAL_VECTOR_V / OL_VBUS_V < MOTOR_PWM_K_MAX) ?
-                      (FOC_CAL_VECTOR_V / OL_VBUS_V) : MOTOR_PWM_K_MAX;
-  const uint32_t total_ms = FOC_CAL_VECTOR_RAMP_MS + FOC_CAL_ALIGN_HOLD_MS;
-
-  if (next == NULL)
-  {
-    return 0U;
-  }
-
-  for (uint32_t elapsed = 0U; elapsed < total_ms; elapsed++)
-  {
-    float ramp = 1.0f;
-
-    if (Motor_Runtime_CheckAbort() == 0U)
-    {
-      return 0U;
-    }
-    if (elapsed < FOC_CAL_VECTOR_RAMP_MS)
-    {
-      ramp = (float)(elapsed + 1U) / (float)FOC_CAL_VECTOR_RAMP_MS;
-    }
-    Motor_Pwm_Output3Phase(k_max * ramp, 0.0f);
-    (void)xTaskDelayUntil(next, pdMS_TO_TICKS(1U));
-  }
-  return 1U;
-}
-
-// 保持电压矢量幅值不变，用余弦平滑的速度曲线转过一个电周期。
-// 起止速度均为零，避免突然启停让转子冲过相邻的机械稳定点。
-// 随后保持目标矢量，让转子在新稳定点停稳。target_position 从 1 开始。
-static uint8_t foc_cal_rotate_pitch(float k, uint32_t target_position, TickType_t *next)
-{
-  const uint32_t rotate_ms = FOC_CAL_STEP_ROTATE_MS;
-  float theta;
-
-  if ((next == NULL) || (k <= 0.0f) || (target_position == 0U))
-  {
-    return 0U;
-  }
-
-  for (uint32_t elapsed = 0U; elapsed < rotate_ms; elapsed++)
-  {
-    float u;
-    float progress;
-
-    if (Motor_Runtime_CheckAbort() == 0U)
-    {
-      return 0U;
-    }
-    u = (float)(elapsed + 1U) / (float)rotate_ms;
-    // progress=u-sin(2*pi*u)/(2*pi) 从 0 平滑到 1，端点速度为 0。
-    progress = u - sinf(TWO_PI_F * u) / TWO_PI_F;
-    theta = TWO_PI_F * ((float)(target_position - 1U) + progress);
-    Motor_Pwm_Output3Phase(k, theta);
-    (void)xTaskDelayUntil(next, pdMS_TO_TICKS(1U));
-  }
-
-  // 新稳定点与旧稳定点相差一个机械极距，电角度指向同一方向。
-  theta = TWO_PI_F * (float)target_position;
-  for (uint32_t elapsed = 0U; elapsed < FOC_CAL_ALIGN_HOLD_MS; elapsed++)
-  {
-    if (Motor_Runtime_CheckAbort() == 0U)
-    {
-      return 0U;
-    }
-    Motor_Pwm_Output3Phase(k, theta);
-    (void)xTaskDelayUntil(next, pdMS_TO_TICKS(1U));
-  }
-  return 1U;
-}
-
-// 执行一次方向辨识和多位置电角度零点标定。
-// 1. 固定矢量吸住转子，再以 2 Hz 旋转 3 s，由编码器机械角增量确定方向。
-// 2. 吸回零矢量后，记录当前机械稳定点；随后每个电周期把矢量平滑转过
-//    一个机械极距，依次在 11 个机械稳定点静止采样，不依赖转子停在哪个极对。
-// 3. 每个稳定点求一个机械角均值及偏置，最后对 MOTOR_POLE_PAIRS 个偏置做圆周平均。
-// 4. 返回的 electrical_offset_deg 是诊断量 offset_meas，不是控制直接使用的偏置。
-// Encoder_SetFocCalibration 保存实测值供比较，但实际电角度仍用确认后的固定偏置。
-Foc_Cal_Result_t Enc_FocCommissioning_Calibrate(float *travel_deg, float *align_deg,
-                                            float *align_span_deg, int8_t *direction,
-                                            float *electrical_offset_deg,
-                                            float *offset_range_deg)
-{
-  Motor_StartResult_t started;
   TickType_t next;
-  float previous_angle;
-  float current_angle;
-  float travel = 0.0f;
-  float k_direction;
-  float k_align;
-  float theta = 0.0f;
-  float previous_align = 0.0f;
-  float first_offset = 0.0f;
-  float min_offset_delta = 0.0f;
-  float max_offset_delta = 0.0f;
-  float sum_offset_sin = 0.0f;
-  float sum_offset_cos = 0.0f;
-  float max_span = 0.0f;
+  uint32_t count;
+  uint32_t resets;
+  uint32_t angle21;
+} Cal_Clock_t;
 
-  if ((travel_deg == NULL) || (align_deg == NULL) || (align_span_deg == NULL) ||
-      (direction == NULL) || (electrical_offset_deg == NULL) ||
-      (offset_range_deg == NULL))
+_Static_assert(configTICK_RATE_HZ == 1000U, "标定轨迹需要 1 ms 节拍");
+_Static_assert(FOC_CAL_MEAN_MS > 0U && FOC_CAL_MEAN_MS < 2048U, "窗口整数角差和不能溢出");
+_Static_assert(FOC_CAL_MULTI_POSITIONS > 0U && FOC_CAL_MULTI_POSITIONS == MOTOR_POLE_PAIRS,
+               "每个极对取一个独立位置");
+
+static Foc_Cal_Result_t abort_reason(void)
+{
+  return Motor_Protection_Active() ? FOC_CAL_RESULT_CANCELLED : FOC_CAL_RESULT_PROTECTION;
+}
+
+static bool cal_frame(Cal_Clock_t *clock, bool first)
+{
+  Encoder_Data_t enc;
+  if (!Encoder_GetData(&enc) || enc.angle21 >= MT6835_ANGLE_MAX ||
+      (uint32_t)(HAL_GetTick() - enc.sample_ms) > OL_ENCODER_MAX_AGE_MS ||
+      (!first && (enc.sample_count == clock->count || enc.fast_resets != clock->resets)))
   {
-    return FOC_CAL_RESULT_START_FAILED;
+    return false;
   }
+  clock->angle21 = enc.angle21;
+  clock->count = enc.sample_count;
+  clock->resets = enc.fast_resets;
+  return true;
+}
 
-  *travel_deg = 0.0f;
-  *align_deg = 0.0f;
-  *align_span_deg = 0.0f;
-  *direction = 0;
-  *electrical_offset_deg = 0.0f;
-  *offset_range_deg = 0.0f;
+static Foc_Cal_Result_t cal_tick(Cal_Clock_t *clock, float k, float theta)
+{
+  if (!Motor_Runtime_CheckAbort()) { return abort_reason(); }
+  if (xTaskGetTickCount() != clock->next) { return FOC_CAL_RESULT_TIMING; }
+  Motor_Pwm_Output3Phase(k, theta);
+  (void)xTaskDelayUntil(&clock->next, pdMS_TO_TICKS(1U));
+  if (xTaskGetTickCount() != clock->next) { return FOC_CAL_RESULT_TIMING; }
+  if (!Motor_Protection_Active()) { return FOC_CAL_RESULT_PROTECTION; }
+  return cal_frame(clock, false) ? FOC_CAL_RESULT_OK : FOC_CAL_RESULT_ENCODER_FAILED;
+}
 
-  started = Motor_Runtime_Start();
-  if (started == MOTOR_START_CANCELLED)
+// 所有静止窗口都明确输出 theta=0。每个极距的旋转角在本周期内计算，避免累计相位。
+static Foc_Cal_Result_t approach(Cal_Clock_t *clock, float k, bool rotate)
+{
+  uint32_t duration = rotate ? FOC_CAL_STEP_ROTATE_MS : FOC_CAL_VECTOR_RAMP_MS;
+  for (uint32_t n = 1U; n <= duration + FOC_CAL_ALIGN_HOLD_MS; ++n)
   {
-    return FOC_CAL_RESULT_CANCELLED;
+    float amplitude = k;
+    float theta = 0.0f;
+    if (n < duration)
+    {
+      float u = (float)n / (float)duration;
+      if (rotate) { theta = TWO_PI_F * u - sinf(TWO_PI_F * u); }
+      else { amplitude *= u; }
+    }
+    Foc_Cal_Result_t result = cal_tick(clock, amplitude, theta);
+    if (result != FOC_CAL_RESULT_OK) { return result; }
   }
-  if (started == MOTOR_START_NOT_STILL)
-  {
-    return FOC_CAL_RESULT_MOVING;
-  }
-  if (started != MOTOR_START_READY)
-  {
-    return FOC_CAL_RESULT_START_FAILED;
-  }
-
-  next = xTaskGetTickCount();
-  if (foc_cal_align_vector(&next) == 0U)
-  {
-    return (Motor_Protection_Active() != 0U) ?
-           FOC_CAL_RESULT_CANCELLED : FOC_CAL_RESULT_PROTECTION;
-  }
-  if (foc_cal_read_angle(&previous_angle) == 0U)
-  {
-    return FOC_CAL_RESULT_ENCODER_FAILED;
-  }
-
-  k_direction = (FOC_CAL_VECTOR_V / OL_VBUS_V < MOTOR_PWM_K_MAX) ?
-                (FOC_CAL_VECTOR_V / OL_VBUS_V) : MOTOR_PWM_K_MAX;
-  for (uint32_t elapsed = 0U; elapsed < FOC_CAL_DIRECTION_MS; elapsed++)
-  {
-    if (Motor_Runtime_CheckAbort() == 0U)
-    {
-      return (Motor_Protection_Active() != 0U) ?
-             FOC_CAL_RESULT_CANCELLED : FOC_CAL_RESULT_PROTECTION;
-    }
-
-    theta += TWO_PI_F * FOC_CAL_DIRECTION_HZ * 0.001f;
-    if (theta >= TWO_PI_F)
-    {
-      theta -= TWO_PI_F;
-    }
-    Motor_Pwm_Output3Phase(k_direction, theta);
-    (void)xTaskDelayUntil(&next, pdMS_TO_TICKS(1U));
-
-    if (foc_cal_read_angle(&current_angle) == 0U)
-    {
-      return FOC_CAL_RESULT_ENCODER_FAILED;
-    }
-    travel += Motor_Runtime_AngleDeltaDeg(current_angle, previous_angle);
-    previous_angle = current_angle;
-  }
-
-  *travel_deg = travel;
-  if (fabsf(travel) < FOC_CAL_MIN_TRAVEL_DEG)
-  {
-    return FOC_CAL_RESULT_ENCODER_FAILED;
-  }
-  *direction = (travel > 0.0f) ? 1 : -1;
-
-  /* 先撤掉差分电压，让转子从旋转状态过渡到新的固定矢量，随后重新
-   * 逐渐加压。这样得到的平均机械角不混入突变过程中的明显摆动。 */
-  Motor_Pwm_Output3Phase(0.0f, 0.0f);
-  vTaskDelay(pdMS_TO_TICKS(50U));
-  next = xTaskGetTickCount();
-  if (foc_cal_align_vector(&next) == 0U)
-  {
-    return (Motor_Protection_Active() != 0U) ?
-           FOC_CAL_RESULT_CANCELLED : FOC_CAL_RESULT_PROTECTION;
-  }
-
-  k_align = (FOC_CAL_VECTOR_V / OL_VBUS_V < MOTOR_PWM_K_MAX) ?
-            (FOC_CAL_VECTOR_V / OL_VBUS_V) : MOTOR_PWM_K_MAX;
-  for (uint32_t position = 0U; position < FOC_CAL_MULTI_POSITIONS; position++)
-  {
-    float reference = 0.0f;
-    float sum_delta = 0.0f;
-    float min_delta = 0.0f;
-    float max_delta = 0.0f;
-    float align_at_position;
-    float offset_at_position;
-    float offset_delta;
-    uint32_t sample_count = 0U;
-
-    if (position > 0U)
-    {
-      next = xTaskGetTickCount();
-      if (foc_cal_rotate_pitch(k_align, position, &next) == 0U)
-      {
-        return (Motor_Protection_Active() != 0U) ?
-               FOC_CAL_RESULT_CANCELLED : FOC_CAL_RESULT_PROTECTION;
-      }
-    }
-
-    theta = TWO_PI_F * (float)position;
-    next = xTaskGetTickCount();
-    for (uint32_t elapsed = 0U; elapsed < FOC_CAL_MEAN_MS; elapsed++)
-    {
-      float delta;
-
-      if (Motor_Runtime_CheckAbort() == 0U)
-      {
-        return (Motor_Protection_Active() != 0U) ?
-               FOC_CAL_RESULT_CANCELLED : FOC_CAL_RESULT_PROTECTION;
-      }
-      Motor_Pwm_Output3Phase(k_align, theta);
-      (void)xTaskDelayUntil(&next, pdMS_TO_TICKS(1U));
-      if (foc_cal_read_angle(&current_angle) == 0U)
-      {
-        return FOC_CAL_RESULT_ENCODER_FAILED;
-      }
-
-      if (sample_count == 0U)
-      {
-        reference = current_angle;
-        min_delta = 0.0f;
-        max_delta = 0.0f;
-      }
-      delta = Motor_Runtime_AngleDeltaDeg(current_angle, reference);
-      if (delta < min_delta) { min_delta = delta; }
-      if (delta > max_delta) { max_delta = delta; }
-      sum_delta += delta;
-      sample_count++;
-    }
-
-    if (sample_count == 0U)
-    {
-      return FOC_CAL_RESULT_ENCODER_FAILED;
-    }
-    align_at_position = foc_cal_wrap_deg(reference + (sum_delta / (float)sample_count));
-    if ((max_delta - min_delta) > max_span)
-    {
-      max_span = max_delta - min_delta;
-    }
-    if ((max_delta - min_delta) > FOC_CAL_MAX_ALIGN_SPAN_DEG)
-    {
-      return FOC_CAL_RESULT_MOVING;
-    }
-
-    offset_at_position = foc_cal_wrap_deg(-((float)(*direction) *
-                                             (float)MOTOR_POLE_PAIRS *
-                                             align_at_position));
-    Dbg_Printf("ENC_FOC sample %lu/%u align=%s deg span=%s deg offset=%s deg\r\n",
-               (unsigned long)(position + 1U), (unsigned)FOC_CAL_MULTI_POSITIONS,
-               Dbg_FmtX2(align_at_position), Dbg_FmtX2(max_delta - min_delta),
-               Dbg_FmtX2(offset_at_position));
-
-    if (position == 0U)
-    {
-      first_offset = offset_at_position;
-    }
-    else
-    {
-      // 转过一个电周期后应停在相邻极对；增量异常说明丢步或未可靠吸合。
-      float expected_step = (float)(*direction) *
-                            (360.0f / (float)MOTOR_POLE_PAIRS);
-      float step_delta = Motor_Runtime_AngleDeltaDeg(align_at_position, previous_align);
-      if (fabsf(step_delta - expected_step) > FOC_CAL_MAX_STEP_ERROR_DEG)
-      {
-        Dbg_Printf("ENC_FOC step mismatch: got=%s deg expected=%s deg\r\n",
-                   Dbg_FmtX2(step_delta), Dbg_FmtX2(expected_step));
-        return FOC_CAL_RESULT_ENCODER_FAILED;
-      }
-    }
-    previous_align = align_at_position;
-
-    offset_delta = Motor_Runtime_AngleDeltaDeg(offset_at_position, first_offset);
-    if (offset_delta < min_offset_delta) { min_offset_delta = offset_delta; }
-    if (offset_delta > max_offset_delta) { max_offset_delta = offset_delta; }
-    sum_offset_sin += sinf(offset_at_position * (TWO_PI_F / 360.0f));
-    sum_offset_cos += cosf(offset_at_position * (TWO_PI_F / 360.0f));
-  }
-
-  // 偏置可能跨过 0/360 度，圆周平均避免算术平均在边界处出错。
-  *electrical_offset_deg = foc_cal_wrap_deg(atan2f(sum_offset_sin, sum_offset_cos) *
-                                             RAD_TO_DEG_F);
-  *offset_range_deg = max_offset_delta - min_offset_delta;
-  *align_span_deg = max_span;
-  // align_deg 改为与平均偏置等效的机械角，使日志仍满足同一个角度关系式。
-  *align_deg = foc_cal_wrap_deg(-(*electrical_offset_deg) * (float)(*direction) /
-                                (float)MOTOR_POLE_PAIRS);
-  Encoder_SetFocCalibration(*direction, *electrical_offset_deg, *align_deg);
   return FOC_CAL_RESULT_OK;
+}
+
+static Foc_Cal_Result_t measure_point(Cal_Clock_t *clock, float k, int8_t direction,
+                                      Foc_Cal_Point_t *point)
+{
+  uint32_t reference = 0U, previous_adc = 0U;
+  int32_t sum = 0, minimum = 0, maximum = 0;
+  float ia = 0.0f, ib = 0.0f, ic = 0.0f;
+  for (uint32_t n = 0U; n < FOC_CAL_MEAN_MS; ++n)
+  {
+    Foc_Cal_Result_t result = cal_tick(clock, k, 0.0f);
+    if (result != FOC_CAL_RESULT_OK) { return result; }
+    if (n == 0U) { reference = clock->angle21; }
+    // 用 21 位整数相对首帧求均值，零度附近同样有效。
+    int32_t delta = MT6835_DeltaCounts(clock->angle21, reference);
+    if (delta < minimum) { minimum = delta; }
+    if (delta > maximum) { maximum = delta; }
+    sum += delta;
+
+    Current_Sense_Data_t adc;
+    if (!Current_Sense_GetData(&adc) || (n && previous_adc == adc.sample_count))
+    {
+      return FOC_CAL_RESULT_PROTECTION;
+    }
+    previous_adc = adc.sample_count;
+    ia += adc.current_a[0];
+    ib += adc.current_a[1];
+    ic += adc.current_a[2];
+  }
+
+  const float scale = 360.0f / (float)MT6835_ANGLE_MAX;
+  point->mechanical_deg = foc_cal_wrap_deg(((float)reference + (float)sum / FOC_CAL_MEAN_MS) * scale);
+  point->span_deg = (float)(maximum - minimum) * scale;
+  point->offset_deg = foc_cal_wrap_deg(-(float)direction * MOTOR_POLE_PAIRS * point->mechanical_deg);
+  // 同 Foc_Current.c 的幅值不变 Clarke 约定。实测电流不用于修改偏置或控制输出。
+  point->alpha_a = (2.0f * ia - ib - ic) / (3.0f * FOC_CAL_MEAN_MS);
+  point->beta_a = (ib - ic) * (0.57735026919f / FOC_CAL_MEAN_MS);
+  if (!isfinite(point->alpha_a) || !isfinite(point->beta_a)) { return FOC_CAL_RESULT_PROTECTION; }
+  return point->span_deg <= FOC_CAL_MAX_ALIGN_SPAN_DEG ? FOC_CAL_RESULT_OK : FOC_CAL_RESULT_MOVING;
+}
+
+static float circular_mean(const Foc_Cal_Point_t *points)
+{
+  float sine = 0.0f, cosine = 0.0f;
+  for (uint32_t n = 0; n < FOC_CAL_MULTI_POSITIONS; ++n)
+  {
+    float phase = points[n].offset_deg * (TWO_PI_F / 360.0f);
+    sine += sinf(phase);
+    cosine += cosf(phase);
+  }
+  return foc_cal_wrap_deg(atan2f(sine, cosine) * RAD_TO_DEG_F);
+}
+
+static Foc_Cal_Result_t evaluate_points(Foc_Cal_Stats_t *s)
+{
+  float min_offset = 0.0f, max_offset = 0.0f;
+  for (uint32_t n = 1; n < FOC_CAL_MULTI_POSITIONS; ++n)
+  {
+    float delta = Motor_Runtime_AngleDeltaDeg(s->point[n].offset_deg, s->point[0].offset_deg);
+    min_offset = fminf(min_offset, delta);
+    max_offset = fmaxf(max_offset, delta);
+  }
+  s->range_deg = max_offset - min_offset;
+  if (s->range_deg > FOC_CAL_MAX_RANGE_DEG) { return FOC_CAL_RESULT_SPREAD; }
+  s->offset_deg = circular_mean(s->point);
+  s->align_deg = foc_cal_wrap_deg(-s->offset_deg * (float)s->direction / MOTOR_POLE_PAIRS);
+  s->use_error_deg = Motor_Runtime_AngleDeltaDeg(s->offset_deg, ENCODER_FOC_INITIAL_OFFSET_DEG);
+  if (s->direction != ENC_RPM_SIGN || fabsf(s->use_error_deg) > FOC_CAL_MAX_USE_ERROR_DEG)
+  {
+    return FOC_CAL_RESULT_MISMATCH;
+  }
+  return FOC_CAL_RESULT_OK;
+}
+
+Foc_Cal_Result_t Enc_FocCommissioning_Calibrate(Foc_Cal_Stats_t *s, bool check_first)
+{
+  if (s == NULL) { return FOC_CAL_RESULT_START_FAILED; }
+  *s = (Foc_Cal_Stats_t){0};
+  Motor_StartResult_t started = Motor_Runtime_Start();
+  if (started == MOTOR_START_CANCELLED) { return FOC_CAL_RESULT_CANCELLED; }
+  if (started == MOTOR_START_NOT_STILL) { return FOC_CAL_RESULT_MOVING; }
+  if (started != MOTOR_START_READY) { return FOC_CAL_RESULT_START_FAILED; }
+
+  Cal_Clock_t clock = {0};
+  if (!cal_frame(&clock, true)) { return FOC_CAL_RESULT_ENCODER_FAILED; }
+  s->vbus_start_v = Sense_GetVbus_V();
+  s->board_start_c = Sense_GetTemp_C();
+  const float k = fminf(FOC_CAL_VECTOR_V / OL_VBUS_V, MOTOR_PWM_K_MAX);
+  clock.next = xTaskGetTickCount();
+  Foc_Cal_Result_t result = approach(&clock, k, false);
+  if (result != FOC_CAL_RESULT_OK) { return result; }
+
+  // 方向测量使用逐帧最短差，允许一次试验超过半圈。还要检查实际行程有没有明显丢步。
+  int64_t travel = 0;
+  for (uint32_t n = 1; n <= FOC_CAL_DIRECTION_MS; ++n)
+  {
+    uint32_t previous = clock.angle21;
+    float turns = (float)n * FOC_CAL_DIRECTION_HZ / 1000.0f;
+    result = cal_tick(&clock, k, TWO_PI_F * (turns - floorf(turns)));
+    if (result != FOC_CAL_RESULT_OK) { return result; }
+    travel += MT6835_DeltaCounts(clock.angle21, previous);
+  }
+  s->travel_deg = (float)travel * (360.0f / (float)MT6835_ANGLE_MAX);
+  const float pitch = 360.0f / MOTOR_POLE_PAIRS;
+  float expected = pitch * FOC_CAL_DIRECTION_HZ * FOC_CAL_DIRECTION_MS / 1000.0f;
+  if (fabsf(s->travel_deg) < FOC_CAL_MIN_TRAVEL_DEG ||
+      fabsf(fabsf(s->travel_deg) - expected) > pitch * 0.5f)
+  {
+    return FOC_CAL_RESULT_TRAVEL;
+  }
+  s->direction = s->travel_deg > 0.0f ? 1 : -1;
+
+  // 撤掉差分电压 50 ms，每拍仍响应取消、保护和断流。
+  for (uint32_t n = 0; n < 50U; ++n)
+  {
+    result = cal_tick(&clock, 0.0f, 0.0f);
+    if (result != FOC_CAL_RESULT_OK) { return result; }
+  }
+
+  const uint32_t total = FOC_CAL_MULTI_POSITIONS + (check_first ? 1U : 0U);
+  for (uint32_t pos = 0; pos < total; ++pos)
+  {
+    result = approach(&clock, k, pos != 0U);
+    if (result != FOC_CAL_RESULT_OK) { return result; }
+    Foc_Cal_Point_t *point = &s->point[pos];
+    result = measure_point(&clock, k, s->direction, point);
+    if (result != FOC_CAL_RESULT_OK && result != FOC_CAL_RESULT_MOVING) { return result; }
+    s->count++;
+    s->max_span_deg = fmaxf(s->max_span_deg, point->span_deg);
+    if (result != FOC_CAL_RESULT_OK) { return result; }
+    if (pos != 0U)
+    {
+      float step = Motor_Runtime_AngleDeltaDeg(point->mechanical_deg, s->point[pos-1U].mechanical_deg);
+      s->step_error_deg = step - (float)s->direction * pitch;
+      if (fabsf(s->step_error_deg) > FOC_CAL_MAX_STEP_ERROR_DEG) { return FOC_CAL_RESULT_STEP; }
+    }
+    if (s->count == FOC_CAL_MULTI_POSITIONS)
+    {
+      result = evaluate_points(s);
+      if (result != FOC_CAL_RESULT_OK) { return result; }
+    }
+  }
+  if (check_first)
+  {
+    // 保留传统 11 点均值。另一组用回访点替代首点，不将同一位置重复加权。
+    s->repeat_delta_deg = Motor_Runtime_AngleDeltaDeg(s->point[FOC_CAL_MULTI_POSITIONS].offset_deg,
+                                                     s->point[0].offset_deg);
+    s->matched_mean_deg = circular_mean(s->point + 1);
+    if (fabsf(s->repeat_delta_deg) > FOC_CAL_MAX_RANGE_DEG) { return FOC_CAL_RESULT_SPREAD; }
+  }
+  s->vbus_end_v = Sense_GetVbus_V();
+  s->board_end_c = Sense_GetTemp_C();
+  return Motor_Runtime_CheckAbort() ? FOC_CAL_RESULT_OK : abort_reason();
 }
 
 /* 用当前编码器电角度生成低幅值 q 轴电压矢量。该阶段没有电流 PI，

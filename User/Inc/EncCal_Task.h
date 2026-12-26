@@ -10,7 +10,9 @@ extern "C" {
 //芯片完成至少 64 圈的校准并自动保存参数，成功后继续保持供电 7 s
 // 完成后需断电重启，并把 MODE 改回 0 重新烧录正常固件
 
+#ifndef ENC_CAL_MODE
 #define ENC_CAL_MODE 0 //本板已完成首次校准，正常运行使用 0
+#endif
 
 #define ENC_CAL_FORCE 0 // FORCE 只控制本次上电已经显示 DONE 时是否重做
 

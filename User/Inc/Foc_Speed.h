@@ -16,15 +16,15 @@ extern "C" {
   ((MOTOR_TORQUE_CONSTANT_NM_PER_A / MOTOR_ROTOR_INERTIA_KG_M2) * (60.0f / 6.28318530718f))
 // 无参数的 foc speedtest 沿用用户当前档。零点跟随带宽变化，单改带宽时 Ki 不变。
 // 2.65 Hz × 44.5 Hz 来源于历史积分增益。要独立调整 Ki，只改这个乘积。
-#define FOC_SPEED_PROPORTIONAL_BANDWIDTH_HZ  100.0f
-#define FOC_SPEED_INTEGRAL_PRODUCT_HZ2       (2.65f * 44.5f)
+#define FOC_SPEED_PROPORTIONAL_BANDWIDTH_HZ  130.0f  //单独控制 Kp
+#define FOC_SPEED_INTEGRAL_PRODUCT_HZ2       (2.65f * 44.5f * 5.0f)  // 单独控制 Ki
 #define FOC_SPEED_INTEGRAL_ZERO_HZ \
   (FOC_SPEED_INTEGRAL_PRODUCT_HZ2 / FOC_SPEED_PROPORTIONAL_BANDWIDTH_HZ)
 #define FOC_SPEED_OMEGA_RAD_S (6.28318530718f * FOC_SPEED_PROPORTIONAL_BANDWIDTH_HZ)
 #define FOC_SPEED_TEST_TARGET_RPM        10.0f   // 低速试验目标机械转速，rpm
-#define FOC_SPEED_KP_A_PER_RPM (FOC_SPEED_OMEGA_RAD_S / FOC_SPEED_IDEAL_GAIN_RPM_PER_S_PER_A) // 比例系数，A/rpm
+#define FOC_SPEED_KP_A_PER_RPM (FOC_SPEED_OMEGA_RAD_S / FOC_SPEED_IDEAL_GAIN_RPM_PER_S_PER_A) // Kp比例系数，A/rpm
 #define FOC_SPEED_KI_A_PER_RPM_S \
-  (FOC_SPEED_KP_A_PER_RPM * (6.28318530718f * FOC_SPEED_INTEGRAL_ZERO_HZ)) // 积分系数，A/(rpm·s)
+  (FOC_SPEED_KP_A_PER_RPM * (6.28318530718f * FOC_SPEED_INTEGRAL_ZERO_HZ)) // Ki积分系数，A/(rpm·s)
 // 首轮 0.05 A 限幅在空载重复试验中既出现饱和仍无法起转，也出现低速振荡；
 // iqstep 的 0.08 A 档已能跟踪，整段相电流峰值约 0.20～0.25 A，低于 0.60 A 软件过流。
 // 第二轮只放宽到 ±0.08 A 提供起转转矩余量；第二、三轮实测 iqref 保持段为 -0.012～0.063 A，仍未触及该限幅。

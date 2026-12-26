@@ -427,7 +427,8 @@ void Encoder_SetFocCalibration(int8_t direction, float measured_offset_deg,
   s_foc_calibration.electrical_offset_deg = ENCODER_FOC_INITIAL_OFFSET_DEG;
   s_foc_calibration.measured_offset_deg = measured_offset_deg;
   s_foc_calibration.align_mechanical_deg = align_mechanical_deg;
-  s_foc_calibration.valid = ((direction == 1) || (direction == -1)) ? 1U : 0U;
+  s_foc_calibration.valid = ((direction == 1 || direction == -1) &&
+                             isfinite(measured_offset_deg) && isfinite(align_mechanical_deg)) ? 1U : 0U;
   taskEXIT_CRITICAL();
 }
 

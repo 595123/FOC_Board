@@ -19,7 +19,7 @@ extern "C" {
 
 // 当前确认的固定电角度偏置。每次 enc foccal 仍测量并报告本次偏置，
 // 但实际角度换算固定使用此值，避免上电吸合重复性改变控制坐标系。
-#define ENCODER_FOC_INITIAL_OFFSET_DEG 291.1f
+#define ENCODER_FOC_INITIAL_OFFSET_DEG 291.5f
 
 // 三点中值之后的一阶低通时间常数，单位为 ms。
 #define ENC_ANGLE_FILTER_TAU_MS 2.0f

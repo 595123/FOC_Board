@@ -27,9 +27,9 @@ static bool request_if_idle(Motor_Command_t command, bool require_calibration)
   return accepted;
 }
 
-void Motor_OpenLoop_RequestStart(void)
+bool Motor_OpenLoop_RequestStart(void)
 {
-  (void)request_if_idle((Motor_Command_t){.type = MOTOR_REQUEST_START}, false);
+  return request_if_idle((Motor_Command_t){.type = MOTOR_REQUEST_START}, false);
 }
 
 void Motor_OpenLoop_RequestStop(void)
@@ -42,6 +42,11 @@ void Motor_OpenLoop_RequestStop(void)
 bool Motor_OpenLoop_RequestFocCalibration(void)
 {
   return request_if_idle((Motor_Command_t){.type = MOTOR_REQUEST_FOC_CAL}, false);
+}
+
+bool Motor_OpenLoop_RequestFocCalibrationCheck(void)
+{
+  return request_if_idle((Motor_Command_t){.type = MOTOR_REQUEST_FOC_CAL, .check_first = true}, false);
 }
 
 bool Motor_OpenLoop_RequestFocVerification(void)

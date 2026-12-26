@@ -236,18 +236,21 @@ static void handle_foc(char *cursor)
 static void handle_encoder(char *cursor)
 {
   char *operation = next_token(&cursor);
-
-  if ((operation == NULL) || (next_token(&cursor) != NULL))
+  char *option = next_token(&cursor);
+  bool check = option != NULL;
+  if (!operation || (check && (!text_equals(operation, "foccal") || !text_equals(option, "check") ||
+                              next_token(&cursor) != NULL)))
   {
-    Dbg_Printf("ERR usage: enc foccal|focverify\r\n");
+    Dbg_Printf("ERR usage: enc foccal [check]|focverify\r\n");
     return;
   }
 
   if (text_equals(operation, "foccal") != 0U)
   {
-    if (Motor_OpenLoop_RequestFocCalibration())
+    if (check ? Motor_OpenLoop_RequestFocCalibrationCheck() : Motor_OpenLoop_RequestFocCalibration())
     {
-      Dbg_Printf("ENC_FOC calibration queued, keep motor unloaded\r\n");
+      Dbg_Printf("ENC_FOC calibration queued%s, keep motor unloaded\r\n",
+                 check ? " (one extra electrical turn)" : "");
     }
     else
     {
@@ -267,7 +270,7 @@ static void handle_encoder(char *cursor)
   }
   else
   {
-    Dbg_Printf("ERR usage: enc foccal|focverify\r\n");
+    Dbg_Printf("ERR usage: enc foccal [check]|focverify\r\n");
   }
 }
 
@@ -491,7 +494,7 @@ static void print_help(void)
   Dbg_Printf("  tel sense|enc|cur|foc|spd|rtos on|off  CUR/FOC/SPD 100Hz, others 10Hz\r\n");
   Dbg_Printf("  tel vofa on               switch to 921600, 1kHz CSV only\r\n");
   Dbg_Printf("  tel vofa off              send at 921600, return to 230400\r\n");
-  Dbg_Printf("  enc foccal                identify direction and electrical zero\r\n");
+  Dbg_Printf("  enc foccal [check]        identify direction and electrical zero; check repeats first point\r\n");
   Dbg_Printf("  enc focverify             low-voltage +/- q-axis angle precheck\r\n");
   Dbg_Printf("  foc curtest               small-current closed-loop Id/Iq test\r\n");
   Dbg_Printf("  foc iqstep 1|2|3          single fixed Iq step test\r\n");

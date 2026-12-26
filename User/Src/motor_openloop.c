@@ -41,12 +41,7 @@ void Motor_OpenLoop_Task(void *argument)
     {
       Motor_Fault_t fault = Motor_Protection_BoardStatus();
       uint8_t cal_result;
-      float travel_deg = 0.0f;
-      float align_deg = 0.0f;
-      float align_span_deg = 0.0f;
-      float electrical_offset_deg = 0.0f;
-      float offset_range_deg = 0.0f;
-      int8_t direction = 0;
+      static Foc_Cal_Stats_t stats; // 电机任务独占，不增加所有控制路径的栈深
       Foc_Cal_Result_t result;
       // 重做标定后若中止或失败，不允许复用上一次的有效标记。
       Encoder_SetFocCalibration(0, 0.0f, 0.0f);
@@ -63,9 +58,7 @@ void Motor_OpenLoop_Task(void *argument)
       }
 
       Foc_Report_CalibrationStart();
-      result = Enc_FocCommissioning_Calibrate(&travel_deg, &align_deg, &align_span_deg,
-                                              &direction, &electrical_offset_deg,
-                                              &offset_range_deg);
+      result = Enc_FocCommissioning_Calibrate(&stats, command.check_first);
       cal_result = Current_Sense_CalibrationResult();
 
       // 取消或正常完成后统一按保护状态收尾；保护已退出时不得再写制动波形。
@@ -75,13 +68,11 @@ void Motor_OpenLoop_Task(void *argument)
       {
         g_ol_faults++;
       }
-      if ((result != FOC_CAL_RESULT_OK) || (fault != MOTOR_OK))
+      if ((result == FOC_CAL_RESULT_OK) && (fault == MOTOR_OK))
       {
-        Encoder_SetFocCalibration(0, 0.0f, 0.0f);
+        Encoder_SetFocCalibration(stats.direction, stats.offset_deg, stats.align_deg);
       }
-      Foc_Report_CalibrationResult(result, fault, g_ol_faults, cal_result,
-                                   direction, travel_deg, align_deg, align_span_deg,
-                                   electrical_offset_deg, offset_range_deg);
+      Foc_Report_CalibrationResult(result, fault, g_ol_faults, cal_result, &stats);
       continue;
     }
 

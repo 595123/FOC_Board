@@ -26,6 +26,7 @@ typedef struct
 {
   Motor_Request_t type;
   uint8_t iq_step;
+  bool check_first;
   Foc_Speed_Profile_t speed_profile;
 } Motor_Command_t;
 

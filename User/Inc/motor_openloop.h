@@ -30,11 +30,13 @@ extern volatile int32_t  g_ol_freq_mhz;
 void Motor_OpenLoop_Task(void *argument);
 
 // 异步请求入口由 Motor_Requests.c 实现。单槽合并，停止请求优先，不形成命令队列。
-void Motor_OpenLoop_RequestStart(void);
+bool Motor_OpenLoop_RequestStart(void);
 void Motor_OpenLoop_RequestStop(void);
 
 // enc foccal：只要求空闲；成功后仍需用独立测得的固定偏置核对控制零点。
 bool Motor_OpenLoop_RequestFocCalibration(void);
+// enc foccal check：额外沿同方向转一个电周期，复测首个吸合点。
+bool Motor_OpenLoop_RequestFocCalibrationCheck(void);
 // enc focverify：使用本次上电标定，允许空载时执行低压 q 轴方向验证。
 bool Motor_OpenLoop_RequestFocVerification(void);
 // foc curtest：历史比例限速电流试验，不是正式速度环。

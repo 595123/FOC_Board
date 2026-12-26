@@ -16,26 +16,59 @@ void Foc_Report_CalibrationStart(void)
              (unsigned)FOC_CAL_MULTI_POSITIONS);
 }
 
+// 等公共制动、关闭驱动之后再打印各点，避免 UART 等待延长带电吸合时间。
+static void report_points(const Foc_Cal_Stats_t *s)
+{
+  char a[DBG_VALUE_SIZE], b[DBG_VALUE_SIZE], c[DBG_VALUE_SIZE], d[DBG_VALUE_SIZE], e[DBG_VALUE_SIZE];
+  for (uint32_t n = 0; n < s->count; ++n)
+  {
+    const Foc_Cal_Point_t *point = &s->point[n];
+    Dbg_FormatFixed(a, sizeof(a), point->mechanical_deg, 4U);
+    Dbg_FormatFixed(b, sizeof(b), point->span_deg, 4U);
+    Dbg_FormatFixed(c, sizeof(c), point->offset_deg, 3U);
+    Dbg_FormatFixed(d, sizeof(d), point->alpha_a * 1000.0f, 2U);
+    Dbg_FormatFixed(e, sizeof(e), point->beta_a * 1000.0f, 2U);
+    if (n < FOC_CAL_MULTI_POSITIONS)
+    {
+      Dbg_Printf("ENC_FOC sample %lu/%u align=%s deg span=%s deg offset=%s deg alpha_mA=%s beta_mA=%s\r\n",
+                 (unsigned long)(n + 1U), (unsigned)FOC_CAL_MULTI_POSITIONS, a, b, c, d, e);
+    }
+    else
+    {
+      Dbg_Printf("ENC_FOC revisit align=%s deg span=%s deg offset=%s deg alpha_mA=%s beta_mA=%s\r\n",
+                 a, b, c, d, e);
+    }
+  }
+}
+
 void Foc_Report_CalibrationResult(Foc_Cal_Result_t result, Motor_Fault_t fault,
                                   uint32_t fault_count, uint8_t cal_result,
-                                  int8_t direction, float travel_deg, float align_deg,
-                                  float align_span_deg, float electrical_offset_deg,
-                                  float offset_range_deg)
+                                  const Foc_Cal_Stats_t *s)
 {
+  report_points(s);
   if ((result == FOC_CAL_RESULT_OK) && (fault == MOTOR_OK))
   {
-    // 一行有 5 个两位小数，超出 Dbg_FmtX2 的 4 个轮换缓冲区。
+    Dbg_Printf("ENC_FOC env vbus_V=%s/%s board_C=%s/%s\r\n",
+               Dbg_FmtX2(s->vbus_start_v), Dbg_FmtX2(s->vbus_end_v),
+               Dbg_FmtX2(s->board_start_c), Dbg_FmtX2(s->board_end_c));
+    if (s->count > FOC_CAL_MULTI_POSITIONS)
+    {
+      Dbg_Printf("ENC_FOC check revisit_minus_first=%s deg matched_mean=%s deg\r\n",
+                 Dbg_FmtX2(s->repeat_delta_deg), Dbg_FmtX2(s->matched_mean_deg));
+    }
     char align[DBG_VALUE_SIZE], span[DBG_VALUE_SIZE], measured[DBG_VALUE_SIZE];
     char used[DBG_VALUE_SIZE], range[DBG_VALUE_SIZE];
-    Dbg_FormatFixed(align, sizeof(align), align_deg, 2U);
-    Dbg_FormatFixed(span, sizeof(span), align_span_deg, 2U);
-    Dbg_FormatFixed(measured, sizeof(measured), electrical_offset_deg, 2U);
+    Dbg_FormatFixed(align, sizeof(align), -s->use_error_deg * (float)s->direction / MOTOR_POLE_PAIRS, 4U);
+    Dbg_Printf("ENC_FOC delta_meas_use=%s deg electrical, equivalent_mech=%s deg\r\n",
+               Dbg_FmtX2(s->use_error_deg), align);
+    Dbg_FormatFixed(align, sizeof(align), s->align_deg, 2U);
+    Dbg_FormatFixed(span, sizeof(span), s->max_span_deg, 4U);
+    Dbg_FormatFixed(measured, sizeof(measured), s->offset_deg, 2U);
     Dbg_FormatFixed(used, sizeof(used), ENCODER_FOC_INITIAL_OFFSET_DEG, 2U);
-    Dbg_FormatFixed(range, sizeof(range), offset_range_deg, 2U);
+    Dbg_FormatFixed(range, sizeof(range), s->range_deg, 2U);
     Dbg_Printf("ENC_FOC OK dir=%d travel=%s deg align=%s deg span=%s deg offset_meas=%s deg offset_use=%s deg range=%s deg n=%u pole_pairs=%u\r\n",
-               (int)direction, Dbg_FmtX1(travel_deg), align, span, measured, used, range,
-               (unsigned)FOC_CAL_MULTI_POSITIONS,
-               (unsigned)MOTOR_POLE_PAIRS);
+               (int)s->direction, Dbg_FmtX1(s->travel_deg), align, span, measured, used, range,
+               (unsigned)FOC_CAL_MULTI_POSITIONS, (unsigned)MOTOR_POLE_PAIRS);
   }
   else if (fault != MOTOR_OK)
   {
@@ -54,10 +87,27 @@ void Foc_Report_CalibrationResult(Foc_Cal_Result_t result, Motor_Fault_t fault,
         Dbg_Printf("ENC_FOC failed: rotor moving or alignment span too large\r\n");
         break;
       case FOC_CAL_RESULT_ENCODER_FAILED:
-        Dbg_Printf("ENC_FOC failed: encoder data invalid or travel too small\r\n");
+        Dbg_Printf("ENC_FOC failed: invalid, repeated or interrupted encoder data\r\n");
+        break;
+      case FOC_CAL_RESULT_TRAVEL:
+        Dbg_Printf("ENC_FOC failed: direction travel=%s deg\r\n", Dbg_FmtX2(s->travel_deg));
+        break;
+      case FOC_CAL_RESULT_STEP:
+        Dbg_Printf("ENC_FOC failed: pitch error=%s deg mechanical\r\n", Dbg_FmtX2(s->step_error_deg));
+        break;
+      case FOC_CAL_RESULT_SPREAD:
+        Dbg_Printf("ENC_FOC failed: range=%s deg revisit_delta=%s deg\r\n",
+                   Dbg_FmtX2(s->range_deg), Dbg_FmtX2(s->repeat_delta_deg));
+        break;
+      case FOC_CAL_RESULT_MISMATCH:
+        Dbg_Printf("ENC_FOC failed: check direction and fixed offset dir=%d measured=%s fixed=%s\r\n",
+                   (int)s->direction, Dbg_FmtX2(s->offset_deg), Dbg_FmtX2(ENCODER_FOC_INITIAL_OFFSET_DEG));
+        break;
+      case FOC_CAL_RESULT_TIMING:
+        Dbg_Printf("ENC_FOC failed: missed calibration tick\r\n");
         break;
       case FOC_CAL_RESULT_PROTECTION:
-        Dbg_Printf("ENC_FOC failed: protection stopped output\r\n");
+        Dbg_Printf("ENC_FOC failed: protection or invalid current sample\r\n");
         break;
       default:
         Dbg_Printf("ENC_FOC failed: motor start unavailable\r\n");
